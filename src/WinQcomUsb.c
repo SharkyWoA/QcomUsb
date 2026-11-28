@@ -81,6 +81,13 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         if (ext->dwc3_va) ext->snps_id = mmio_read32(ext->dwc3_va, DWC3_GSNPSID);
                     }
 
+                    /* Release Parade PS5169 active-low reset (GPIO 7 HIGH) before I2C probe */
+                    if (ext->tlmm_va && !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_RESET)) {
+                        sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, 0U, 0U, TLMM_PULL_NONE, TRUE);
+                        sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, TRUE);
+                        KeStallExecutionProcessor(5000);
+                    }
+
                     /* Vote QUP1 + SE0 clocks and probe Parade PS5169 @ 0x28 on i2c0 */
                     static const uint32_t qup1_s0_halts[5] = {
                         SM8550_GCC_QUP1_M_AHB_CBCR, SM8550_GCC_QUP1_S_AHB_CBCR,
