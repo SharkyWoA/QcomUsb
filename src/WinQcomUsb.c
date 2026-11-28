@@ -81,6 +81,11 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         if (ext->dwc3_va) ext->snps_id = mmio_read32(ext->dwc3_va, DWC3_GSNPSID);
                     }
 
+                    /* Configure i2c0 (QUP1 SE0: GPIO 28 SDA, GPIO 29 SCL, func=1 qup1_se0, pull-up) */
+                    if (ext->tlmm_va) {
+                        sm8550_gpio_cfg(ext->tlmm_va, 28U, 1U, 0U, TLMM_PULL_UP, FALSE);
+                        sm8550_gpio_cfg(ext->tlmm_va, 29U, 1U, 0U, TLMM_PULL_UP, FALSE);
+                    }
                     /* Release Parade PS5169 active-low reset (GPIO 7 HIGH) before I2C probe */
                     if (ext->tlmm_va && !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_RESET)) {
                         sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, 0U, 0U, TLMM_PULL_NONE, TRUE);
