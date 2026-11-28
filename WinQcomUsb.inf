@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = USB
 ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
 Provider    = %ManufacturerName%
-DriverVer   = 11/28/2026,1.0.0.0
+DriverVer=01/01/2024,1.0.7.0
 CatalogFile = WinQcomUsb.cat
 PnpLockdown = 1
 
