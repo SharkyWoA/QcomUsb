@@ -107,19 +107,19 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         ext->i2c0_va = MmMapIoSpace(i2c_pa, SM8550_QUP_SE_STRIDE, MmNonCached);
                         if (ext->i2c0_va) {
                             uint32_t fw_rev = mmio_read32(ext->i2c0_va, GENI_FW_REVISION);
-                            uint32_t proto = (fw_rev >> 28) & 0xFU;
+                            /* Mainline qcom-geni-se.h: FW_REV_PROTOCOL_MSK = GENMASK(15, 8) */
+                            uint32_t proto = (fw_rev >> 8) & 0xFFU;
                             if (proto == GENI_PROTO_I2C) {
                                 geni_setup_fifo_packing(ext->i2c0_va);
+                                geni_setup_i2c_100khz(ext->i2c0_va);
                                 uint8_t reg_mode = 0x40U;
                                 uint8_t val = 0U;
-                                if (NT_SUCCESS(geni_i2c_write(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_mode, 1U)) &&
-                                    NT_SUCCESS(geni_i2c_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &val, 1U))) {
+                                if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_mode, 1U, &val, 1U))) {
                                     ext->ps5169_mode = val;
                                     ext->ps5169_ok = TRUE;
                                 }
                                 uint8_t reg_cfg = 0x8DU;
-                                if (NT_SUCCESS(geni_i2c_write(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_cfg, 1U)) &&
-                                    NT_SUCCESS(geni_i2c_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &val, 1U))) {
+                                if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_cfg, 1U, &val, 1U))) {
                                     ext->ps5169_cfg = val;
                                 }
                             }
