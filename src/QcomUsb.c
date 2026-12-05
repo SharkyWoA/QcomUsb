@@ -86,14 +86,16 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         sm8550_gpio_cfg(ext->tlmm_va, 28U, 1U, 0U, TLMM_PULL_UP, FALSE);
                         sm8550_gpio_cfg(ext->tlmm_va, 29U, 1U, 0U, TLMM_PULL_UP, FALSE);
                     }
-                    /* Release Parade PS5169 active-low reset (GPIO 7 HIGH) before I2C probe */
-                    if (ext->tlmm_va && !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_RESET)) {
+                    /* Release Parade PS5169 enable (GPIO 7 HIGH, active-high mi,ps5169-enable) before I2C probe */
+                    if (ext->tlmm_va) {
                         sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, 0U, 0U, TLMM_PULL_NONE, TRUE);
                         sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, TRUE);
-                        KeStallExecutionProcessor(5000);
+                        LARGE_INTEGER delay;
+                        delay.QuadPart = -250000LL; /* 25 ms at PASSIVE_LEVEL */
+                        KeDelayExecutionThread(KernelMode, FALSE, &delay);
                     }
 
-                    /* Vote QUP1 + SE0 clocks and probe Parade PS5169 @ 0x28 on i2c0 */
+                    /* Vote QUP1 + SE0 clocks and probe Parade PS5169 @ 0x28 on i2c0 (with retry matching Linux ps5169.ko) */
                     static const uint32_t qup1_s0_halts[5] = {
                         SM8550_GCC_QUP1_M_AHB_CBCR, SM8550_GCC_QUP1_S_AHB_CBCR,
                         SM8550_GCC_QUP1_CORE_CBCR, SM8550_GCC_QUP1_CORE2X_CBCR,
@@ -112,15 +114,24 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                             if (proto == GENI_PROTO_I2C) {
                                 geni_setup_fifo_packing(ext->i2c0_va);
                                 geni_setup_i2c_100khz(ext->i2c0_va);
-                                uint8_t reg_mode = 0x40U;
-                                uint8_t val = 0U;
-                                if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_mode, 1U, &val, 1U))) {
-                                    ext->ps5169_mode = val;
-                                    ext->ps5169_ok = TRUE;
+                                for (ULONG attempt = 0; attempt < 3U && !ext->ps5169_ok; attempt++) {
+                                    uint8_t reg_mode = 0x40U;
+                                    uint8_t val = 0U;
+                                    if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_mode, 1U, &val, 1U))) {
+                                        ext->ps5169_mode = val;
+                                        ext->ps5169_ok = TRUE;
+                                        break;
+                                    }
+                                    LARGE_INTEGER retryDelay;
+                                    retryDelay.QuadPart = -250000LL; /* 25 ms */
+                                    KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
                                 }
-                                uint8_t reg_cfg = 0x8DU;
-                                if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_cfg, 1U, &val, 1U))) {
-                                    ext->ps5169_cfg = val;
+                                if (ext->ps5169_ok) {
+                                    uint8_t reg_cfg = 0x8DU;
+                                    uint8_t val = 0U;
+                                    if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_cfg, 1U, &val, 1U))) {
+                                        ext->ps5169_cfg = val;
+                                    }
                                 }
                             }
                         }
@@ -129,7 +140,7 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->started = TRUE;
 
                 klog_reset(&g_UsbLog);
-                klog_str(&g_UsbLog, "=== WinQcomUsb v1.0.7.0 (DWC3 + Parade PS5169 @0x28) ===\r\n");
+                klog_str(&g_UsbLog, "=== WinQcomUsb v2.1.1.0 (DWC3 + Parade PS5169 @0x28) ===\r\n");
                 klog_str(&g_UsbLog, "USB30_MSTR_CBCR="); klog_hex32(&g_UsbLog, ext->usb_mstr_cbcr);
                 klog_str(&g_UsbLog, " DWC3_GSNPSID="); klog_hex32(&g_UsbLog, ext->snps_id);
                 klog_nl(&g_UsbLog);
