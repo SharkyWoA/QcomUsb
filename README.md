@@ -1,5 +1,8 @@
 # QcomUsb
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Qualcomm SM8550 DWC3 USB-C dual-role Host/OTG and Parade PS5169 DisplayPort Alt-Mode I2C mux driver (`QcomUsb.inf`, `src/QcomUsb.c`, v2.1.0) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Highlights
