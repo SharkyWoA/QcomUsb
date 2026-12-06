@@ -20,6 +20,10 @@
 #define PA_EUSB2_PHY            0x088E3000ULL
 #define PA_QMP_USB3_PHY         0x088E8000ULL
 #define PA_QSCRATCH_PAGE        0x0A6F8000ULL
+#define PA_SPMI_CORE            0x0C400000ULL
+#define PA_SPMI_CNFG            0x0C42D000ULL
+#define PA_SPMI_OBSRVR          0x0C440000ULL
+#define PA_SPMI_CHNLS           0x0C500000ULL
 
 #define DWC3_GSNPSID            0xC120U
 #define GCC_QUP1_S0_BIT         (1U << 22)
@@ -52,6 +56,7 @@ typedef struct _USB_EXT {
     UCHAR          orient;
     UCHAR          ps5169_cfg;
     UCHAR          ps5169_mode;
+    UCHAR          rptr_ok;
     BOOLEAN        ps5169_ok;
     BOOLEAN        fallback_ran;
     BOOLEAN        started;
@@ -371,13 +376,64 @@ static void ps5169_full_configure(volatile void *i2c, BOOLEAN reverse) {
     (void)geni_i2c_write(i2c, SHENG_I2C_PS5169_ADDR, mode_cmd, 2U);
 }
 
+static BOOLEAN usb_spmi_chn_wr8(volatile void *chn, uint8_t reg, uint8_t val) {
+    mmio_write32(chn, 0x10U, (uint32_t)val);
+    mmio_write32(chn, 0x00U, ((uint32_t)reg << 4));
+    for (uint32_t i = 0; i < 1000U; i++) {
+        uint32_t st = mmio_read32(chn, 0x08U);
+        if (st & 1U) return (st & 0xEU) == 0U;
+        KeStallExecutionProcessor(2);
+    }
+    return FALSE;
+}
+
+static UCHAR usb_init_eusb2_repeater_host(void) {
+    /* PM8550B eUSB2 Repeater (SPMI v7 PPID 0x7FD, APPS-owned APID):
+     * Enable, apply SM8550 tuning, and set Host-mode 19.2 MHz clock override (0xE8/0xED = 0x40)
+     * per mainline phy-qcom-eusb2-repeater.c (fixes USB 2.0 HS Port Reset failure in Host mode). */
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)PA_SPMI_CORE;   volatile void *sc = MmMapIoSpace(pa, 0x4000U, MmNonCached);
+    pa.QuadPart = (LONGLONG)PA_SPMI_CNFG;   volatile void *sn = MmMapIoSpace(pa, 0x2000U, MmNonCached);
+    UCHAR ok = 0U;
+    int32_t found = -1;
+    if (sc && sn) {
+        uint32_t ver = mmio_read32(sc, 0x00U);
+        uint32_t apids = mmio_read32(sc, 0x04U) & 0x7FFU;
+        if ((ver & 0xF0000000U) == 0x70000000U && apids <= 1024U) {
+            for (uint32_t i = 0; i < apids; i++) {
+                uint32_t m = mmio_read32(sc, 0x2000U + 4U * i);
+                if (!m || (((m >> 8) & 0xFFFU) != 0x7FDU)) continue;
+                if ((mmio_read32(sn, 4U * i) & 7U) == 0U) { found = (int32_t)i; break; }
+            }
+        }
+    }
+    if (sn) MmUnmapIoSpace((PVOID)sn, 0x2000U);
+    if (sc) MmUnmapIoSpace((PVOID)sc, 0x4000U);
+    if (found >= 0) {
+        pa.QuadPart = (LONGLONG)(PA_SPMI_CHNLS + (uint64_t)found * 0x1000ULL);
+        volatile void *chn = MmMapIoSpace(pa, 0x1000U, MmNonCached);
+        if (chn) {
+            BOOLEAN w = usb_spmi_chn_wr8(chn, 0x46U, 0x80U)
+                     && usb_spmi_chn_wr8(chn, 0x51U, 0x08U)
+                     && usb_spmi_chn_wr8(chn, 0x54U, 0x03U)
+                     && usb_spmi_chn_wr8(chn, 0x57U, 0x05U)
+                     && usb_spmi_chn_wr8(chn, 0xE8U, 0x40U)
+                     && usb_spmi_chn_wr8(chn, 0xEDU, 0x40U);
+            ok = w ? 1U : 0U;
+            MmUnmapIoSpace((PVOID)chn, 0x1000U);
+        }
+    }
+    return ok;
+}
+
 static void usb_flush_log(USB_EXT *ext) {
     klog_reset(&g_UsbLog);
-    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.2.0 (DWC3 + QMP USB3 + Parade PS5169 @0x28) ===\r\n");
+    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.3.0 (DWC3 + eUSB2 Repeater + QMP USB3 + Parade PS5169 @0x28) ===\r\n");
     klog_str(&g_UsbLog, "USB30_MSTR_CBCR="); klog_hex32(&g_UsbLog, ext->usb_mstr_cbcr);
     klog_str(&g_UsbLog, " PIPE_CBCR="); klog_hex32(&g_UsbLog, ext->pipe_cbcr);
     klog_str(&g_UsbLog, " DWC3_GSNPSID="); klog_hex32(&g_UsbLog, ext->snps_id);
     klog_str(&g_UsbLog, " FALLBACK="); klog_u32(&g_UsbLog, ext->fallback_ran ? 1U : 0U);
+    klog_str(&g_UsbLog, " RPTR_HOST="); klog_u32(&g_UsbLog, ext->rptr_ok);
     klog_nl(&g_UsbLog);
     klog_str(&g_UsbLog, "PS5169_OK="); klog_u32(&g_UsbLog, ext->ps5169_ok ? 1U : 0U);
     klog_str(&g_UsbLog, " mode_0x40=0x"); klog_hex8(&g_UsbLog, ext->ps5169_mode);
@@ -396,19 +452,19 @@ static void usb_flush_log(USB_EXT *ext) {
 static VOID NTAPI UsbOrientThread(PVOID Context) {
     USB_EXT *ext = (USB_EXT *)Context;
     while (!__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) {
-        LARGE_INTEGER wait250ms;
-        wait250ms.QuadPart = -2500000LL; /* 250 ms */
-        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait250ms);
+        LARGE_INTEGER wait20ms;
+        wait20ms.QuadPart = -200000LL; /* 20 ms fast poll (< USB 100 ms attach debounce) */
+        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait20ms);
         if (__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) break;
         if (!ext->tlmm_va) continue;
 
         UCHAR cur = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
         if (cur == ext->orient) continue;
 
-        /* 50 ms debounce before switching SuperSpeed lanes */
-        LARGE_INTEGER wait50ms;
-        wait50ms.QuadPart = -500000LL;
-        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait50ms);
+        /* 15 ms debounce before switching SuperSpeed lanes (total latency ~35 ms -> zero USB2 jump) */
+        LARGE_INTEGER wait15ms;
+        wait15ms.QuadPart = -150000LL;
+        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait15ms);
         if (__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) break;
 
         UCHAR confirm = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
@@ -425,7 +481,7 @@ static VOID NTAPI UsbOrientThread(PVOID Context) {
             (void)usb_qmp_program(ext->gcc_va, ext->qmp_va, rev, TRUE);
             ext->pipe_cbcr = mmio_read32(ext->gcc_va, 0x39068U);
         }
-        /* Re-sync DWC3 PIPE3 interface & kick xHCI USB3 port (PORTSC1 WPR) to train on the newly selected CC lane */
+        /* Re-sync DWC3 PIPE3 interface & kick xHCI USB3 port (PORTSC1 WPR) only when attaching/unlinked */
         if (ext->dwc3_va) {
             usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), (1U << 31)); /* GUSB3PIPECTL.PHYSOFTRST = 1 */
             usb_delay_ms(5);
@@ -433,17 +489,20 @@ static VOID NTAPI UsbOrientThread(PVOID Context) {
             usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 17) | (1U << 27), 0U);
             usb_rmw32(ext->dwc3_va, 0xC11CU, (1U << 17) | (1U << 16), (1U << 17) | (1U << 16));
             usb_rmw32(ext->dwc3_va, 0xD024U, (1U << 10), (1U << 10)); /* FORCE_GEN1 (5 Gbps) */
-            usb_delay_ms(10);
+            usb_delay_ms(5);
             ext->last_usbcmd = mmio_read32(ext->dwc3_va, 0x20U);
+            uint32_t p0 = mmio_read32(ext->dwc3_va, 0x420U);
             uint32_t p1 = mmio_read32(ext->dwc3_va, 0x430U);
             if ((p1 & (1U << 9)) == 0U) {
                 mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9));
-                usb_delay_ms(20);
+                usb_delay_ms(10);
                 p1 = mmio_read32(ext->dwc3_va, 0x430U);
             }
-            /* Preserve PP=1, zero PED (bit 1) and RW1C change bits (23:17), assert WPR (bit 31) */
-            mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9) | (1U << 31));
-            usb_delay_ms(150);
+            /* Only fire WPR if SS port is not already enabled and a device is attaching (avoid spurious WPR on unplug) */
+            if ((p1 & 3U) != 3U && (rev || (p0 & 1U) || (p1 & 1U))) {
+                mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9) | (1U << 31));
+                usb_delay_ms(100);
+            }
             ext->last_portsc1 = mmio_read32(ext->dwc3_va, 0x430U);
         }
         ext->orient = confirm;
@@ -518,6 +577,17 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                             usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 17) | (1U << 27), 0U);
                             usb_rmw32(ext->dwc3_va, 0xC11CU, (1U << 17) | (1U << 16), (1U << 17) | (1U << 16));
                             usb_rmw32(ext->dwc3_va, 0xD024U, (1U << 10), (1U << 10));
+                        }
+                    }
+
+                    /* Ensure PM8550B eUSB2 Repeater is in Host mode & QSCRATCH HS VBUS override is cleared */
+                    ext->rptr_ok = usb_init_eusb2_repeater_host();
+                    {
+                        PHYSICAL_ADDRESS qspa; qspa.QuadPart = (LONGLONG)PA_QSCRATCH_PAGE;
+                        volatile void *qs = MmMapIoSpace(qspa, 0x1000U, MmNonCached);
+                        if (qs) {
+                            usb_rmw32(qs, 0x810U, (1U << 20) | (1U << 28), 0U);
+                            MmUnmapIoSpace((PVOID)qs, 0x1000U);
                         }
                     }
 
