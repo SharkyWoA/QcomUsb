@@ -1,12 +1,12 @@
 /*
- * WinQcomUsb.c - Qualcomm SM8550 USB-C Companion (DWC3 + Parade PS5169 DP Mux @0x28).
- * Coordinates cleanly with DSDT_MTP.URS0 (Windows in-box urssynopsys.sys + usbxhci.sys)
- * without claiming 0x0A600000 or reading unclocked registers.
+ * QcomUsb.c - Qualcomm SM8550 USB-C Companion (DWC3 + eUSB2/QMP USB3 PHY + Parade PS5169 @0x28).
  *
- * Strictly matches sm8550-xiaomi-sheng.dts:
- *   - DWC3 GSNPSID @ 0x0A60C120 (clock-gated on GCC_USB30_PRIM_MSTR_CBCR 0x39018)
- *   - Parade PS5169 @ 0x28 on i2c0 (QUP1 SE0 @ 0x00A80000, GCC_QUPV3_WRAP1_S0 bit 22, CBCR 0x18004)
- *   - GPIO 7 (PS5169 reset, active-low), GPIO 11 (orientation)
+ * Strictly matches sm8550-xiaomi-sheng.dts & mainline Linux:
+ *   - DWC3 @ 0x0A600000 / QSCRATCH @ 0x0A6F8800 (cooperates cleanly with Windows urssynopsys.sys + usbxhci.sys)
+ *   - SNPS eUSB2 HS PHY @ 0x088E3000 + QMP USB3-DP Combo PHY @ 0x088E8000 (cold-boot fallback + orientation switch)
+ *   - Parade PS5169 USB 3.2 Gen 2 retimer/mux @ 0x28 on i2c0 (QUP1 SE0 @ 0x00A80000)
+ *   - GPIO 7 (PS5169 enable, active-high), GPIO 11 (USB-C CC orientation)
+ *   - Background orientation monitor thread (250 ms poll, 50 ms debounce, clean STOP/REMOVE teardown)
  *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver) for Modern Standby S0ix
  *   - Write-through telemetry to C:\Users\Public\winsheng_usb.log
  */
@@ -16,9 +16,26 @@
 #include "sm8550_geni.h"
 #include "winsheng_klog.h"
 
+#define PA_TCSR_CLKREF          0x01FD5000ULL
+#define PA_EUSB2_PHY            0x088E3000ULL
+#define PA_QMP_USB3_PHY         0x088E8000ULL
+#define PA_QSCRATCH_PAGE        0x0A6F8000ULL
+#define PA_SPMI_CORE            0x0C400000ULL
+#define PA_SPMI_CNFG            0x0C42D000ULL
+#define PA_SPMI_OBSRVR          0x0C440000ULL
+#define PA_SPMI_CHNLS           0x0C500000ULL
+
 #define DWC3_GSNPSID            0xC120U
 #define GCC_QUP1_S0_BIT         (1U << 22)
 #define GCC_QUP1_S0_CBCR        0x18004U
+#define USB_RPMH_TCS_INDEX      2U
+#define USB_RPMH_TCS_STRIDE     672U
+
+typedef struct _USB_QMP_REG {
+    uint16_t off;
+    uint8_t  val;
+    uint8_t  lanes;
+} USB_QMP_REG;
 
 typedef struct _USB_EXT {
     PDEVICE_OBJECT lower_dev;
@@ -26,23 +43,491 @@ typedef struct _USB_EXT {
     volatile void *tlmm_va;
     volatile void *dwc3_va;
     volatile void *i2c0_va;
+    volatile void *qmp_va;
+    KEVENT         stop_event;
+    PVOID          thread_obj;
+    volatile LONG  stop_flag;
     ULONG          snps_id;
     ULONG          usb_mstr_cbcr;
+    ULONG          pipe_cbcr;
+    ULONG          ori_flips;
+    ULONG          last_usbcmd;
+    ULONG          last_portsc1;
+    UCHAR          orient;
     UCHAR          ps5169_cfg;
     UCHAR          ps5169_mode;
+    UCHAR          rptr_ok;
     BOOLEAN        ps5169_ok;
+    BOOLEAN        fallback_ran;
     BOOLEAN        started;
 } USB_EXT;
 
 static WINSHENG_KLOG g_UsbLog;
 static const WCHAR   g_UsbLogPath[] = L"\\??\\C:\\Users\\Public\\winsheng_usb.log";
 
+static const USB_QMP_REG g_usb_serdes[] = {
+    {0x000U,0xC0U,3},{0x004U,0x01U,3},{0x010U,0x02U,3},{0x014U,0x16U,3},
+    {0x018U,0x36U,3},{0x01CU,0x04U,3},{0x020U,0x16U,3},{0x024U,0x41U,3},
+    {0x028U,0x41U,3},{0x02CU,0x00U,3},{0x030U,0x55U,3},{0x034U,0x75U,3},
+    {0x038U,0x01U,3},{0x03CU,0x01U,3},{0x048U,0x25U,3},{0x04CU,0x02U,3},
+    {0x050U,0x5CU,3},{0x054U,0x0FU,3},{0x058U,0x5CU,3},{0x05CU,0x0FU,3},
+    {0x060U,0xC0U,3},{0x064U,0x01U,3},{0x070U,0x02U,3},{0x074U,0x16U,3},
+    {0x078U,0x36U,3},{0x080U,0x08U,3},{0x084U,0x1AU,3},{0x088U,0x41U,3},
+    {0x08CU,0x00U,3},{0x090U,0x55U,3},{0x094U,0x75U,3},{0x098U,0x01U,3},
+    {0x0A8U,0x25U,3},{0x0ACU,0x02U,3},{0x0BCU,0x0AU,3},{0x0C0U,0x01U,3},
+    {0x0CCU,0x62U,3},{0x0D0U,0x02U,3},{0x0E8U,0x0CU,3},{0x110U,0x1AU,3},
+    {0x124U,0x14U,3},{0x140U,0x04U,3},{0x170U,0x20U,3},{0x174U,0x16U,3},
+    {0x1A4U,0xB6U,3},{0x1A8U,0x4BU,3},{0x1ACU,0x37U,3},{0x1B4U,0x0CU,3},
+};
+static const USB_QMP_REG g_usb_tx[] = {
+    {0x034U,0x00U,3},{0x038U,0x00U,3},{0x03CU,0x1FU,3},{0x040U,0x09U,3},
+    {0x084U,0xF5U,3},{0x08CU,0x3FU,3},{0x090U,0x3FU,3},{0x094U,0x5FU,3},
+    {0x0A4U,0x12U,3},{0x0E4U,0x21U,1},{0x0E4U,0x05U,2},
+};
+static const USB_QMP_REG g_usb_rx[] = {
+    {0x008U,0x0AU,3},{0x014U,0x06U,3},{0x030U,0x2FU,3},{0x034U,0x7FU,3},
+    {0x03CU,0xFFU,3},{0x040U,0x0FU,3},{0x044U,0x99U,3},{0x04CU,0x08U,3},
+    {0x050U,0x08U,3},{0x054U,0x00U,3},{0x058U,0x0AU,3},{0x060U,0xA0U,3},
+    {0x0D4U,0x54U,3},{0x0D8U,0x0FU,3},{0x0DCU,0x13U,3},{0x0ECU,0x0FU,3},
+    {0x0F0U,0x4AU,3},{0x0F4U,0x0AU,3},{0x0F8U,0x07U,3},{0x0FCU,0x00U,3},
+    {0x110U,0x47U,3},{0x11CU,0x04U,3},{0x124U,0x0EU,3},{0x170U,0xDCU,3},
+    {0x174U,0x5CU,3},{0x178U,0x9CU,3},{0x17CU,0x1DU,3},{0x180U,0x09U,3},
+    {0x1A0U,0x04U,3},{0x1A4U,0x38U,3},{0x1A8U,0x0CU,3},{0x1B0U,0x10U,3},
+    {0x1E4U,0x14U,3},{0x1F8U,0x08U,3},
+    {0x15CU,0x3FU,1},{0x160U,0xBFU,1},{0x164U,0xFFU,1},{0x168U,0xDFU,1},{0x16CU,0xEDU,1},
+    {0x15CU,0xBFU,2},{0x160U,0xBFU,2},{0x164U,0xBFU,2},{0x168U,0xDFU,2},{0x16CU,0xFDU,2},
+};
+static const USB_QMP_REG g_usb_pcs[] = {
+    {0x0C4U,0xC4U,3},{0x0C8U,0x89U,3},{0x0CCU,0x20U,3},{0x0D8U,0x13U,3},
+    {0x0DCU,0x21U,3},{0x188U,0x99U,3},{0x190U,0xE7U,3},{0x194U,0x03U,3},
+    {0x1B0U,0x0AU,3},{0x1C0U,0x88U,3},{0x1C4U,0x13U,3},{0x1D0U,0x0CU,3},
+    {0x1DCU,0x4BU,3},{0x1ECU,0x10U,3},
+};
+static const USB_QMP_REG g_usb_pcs_usb[] = {
+    {0x018U,0xF8U,3},{0x03CU,0x07U,3},{0x040U,0x40U,3},{0x044U,0x00U,3},{0x000U,0x68U,3},
+};
+
+static void usb_delay_us(uint32_t us) {
+    LARGE_INTEGER li;
+    li.QuadPart = -10LL * (LONGLONG)us;
+    KeDelayExecutionThread(KernelMode, FALSE, &li);
+}
+
+static void usb_delay_ms(uint32_t ms) { usb_delay_us(ms * 1000U); }
+
+static void usb_rmw32(volatile void *base, uint32_t off, uint32_t mask, uint32_t val) {
+    uint32_t r = (mmio_read32(base, off) & ~mask) | (val & mask);
+    mmio_write32(base, off, r);
+    (void)mmio_read32(base, off);
+}
+
+static uint16_t usb_le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static uint32_t usb_le32(const uint8_t *p) { return (uint32_t)usb_le16(p) | ((uint32_t)usb_le16(p + 2) << 16); }
+
+static uint32_t usb_cmd_db_find(const uint8_t *db, size_t bytes, const char *name) {
+    if (bytes < 144 || usb_le32(db + 4) != 0x0c0330dbU) return 0;
+    uint8_t id[8] = {0};
+    for (int i = 0; i < 8 && name[i]; i++) id[i] = (uint8_t)name[i];
+    for (int s = 0; s < 8; s++) {
+        const uint8_t *sl = db + 8 + 16 * s;
+        if (!usb_le16(sl)) break;
+        size_t heads = 144U + usb_le16(sl + 2);
+        size_t count = usb_le16(sl + 6);
+        if (heads + count * 24 > bytes) return 0;
+        for (size_t e = 0; e < count; e++) {
+            const uint8_t *en = db + heads + 24 * e;
+            int eq = 1;
+            for (int k = 0; k < 8; k++) if (en[k] != id[k]) { eq = 0; break; }
+            if (eq) return usb_le32(en + 16);
+        }
+    }
+    return 0;
+}
+
+static void usb_rpmh_send_tcs2(volatile void *rsc, uint32_t drv_major, uint32_t addr, uint32_t val) {
+    uint32_t tcs_base = 0x0D00U + USB_RPMH_TCS_INDEX * USB_RPMH_TCS_STRIDE;
+    uint32_t irq_bit  = (1U << USB_RPMH_TCS_INDEX);
+    uint32_t wait     = tcs_base + ((drv_major >= 3U) ? 0x20U : 0x10U);
+    uint32_t ctrl     = tcs_base + ((drv_major >= 3U) ? 0x24U : 0x14U);
+    uint32_t cmden    = tcs_base + ((drv_major >= 3U) ? 0x2CU : 0x1CU);
+    uint32_t msgid    = tcs_base + ((drv_major >= 3U) ? 0x34U : 0x30U);
+    uint32_t caddr    = tcs_base + ((drv_major >= 3U) ? 0x38U : 0x34U);
+    uint32_t cdata    = tcs_base + ((drv_major >= 3U) ? 0x3CU : 0x38U);
+
+    mmio_write32(rsc, ctrl, 0U);
+    mmio_write32(rsc, 0x0D08U, irq_bit);
+    mmio_write32(rsc, msgid, 8U | (1U << 8) | (1U << 16));
+    mmio_write32(rsc, caddr, addr);
+    mmio_write32(rsc, cdata, val);
+    mmio_write32(rsc, wait, 1U);
+    mmio_write32(rsc, cmden, 1U);
+    mmio_write32(rsc, ctrl, 1U << 16);
+    mmio_write32(rsc, ctrl, (1U << 16) | (1U << 24));
+    usb_delay_ms(2);
+    mmio_write32(rsc, 0x0D08U, irq_bit);
+    mmio_write32(rsc, ctrl, 0U);
+    mmio_write32(rsc, cmden, 0U);
+}
+
+static void usb_vote_rails_fallback(void) {
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)SM8550_PA_CMD_DB;
+    volatile void *cdb = MmMapIoSpace(pa, 0x20000U, MmNonCached);
+    pa.QuadPart = (LONGLONG)SM8550_PA_APPS_RSC;
+    volatile void *rsc = MmMapIoSpace(pa, 0x3000U, MmNonCached);
+    if (cdb && rsc) {
+        static uint8_t copy[0x20000U];
+        for (uint32_t o = 0; o < sizeof(copy); o += 4U) {
+            uint32_t w = mmio_read32(cdb, o);
+            copy[o+0] = (uint8_t)(w & 0xFFU);
+            copy[o+1] = (uint8_t)((w >> 8) & 0xFFU);
+            copy[o+2] = (uint8_t)((w >> 16) & 0xFFU);
+            copy[o+3] = (uint8_t)((w >> 24) & 0xFFU);
+        }
+        uint32_t drv_major = (mmio_read32(rsc, 0U) >> 16) & 0xFFU;
+        mmio_write32(rsc, 0x0D00U, mmio_read32(rsc, 0x0D00U) | (1U << USB_RPMH_TCS_INDEX));
+        static const struct { const char *name; uint32_t mv; } rails[5] = {
+            { "ldoe1", 880U }, { "ldoe3", 1200U }, { "ldof3", 912U },
+            { "ldob15", 1800U }, { "ldob5", 3104U }
+        };
+        for (uint32_t i = 0; i < 5U; i++) {
+            uint32_t a = usb_cmd_db_find(copy, sizeof(copy), rails[i].name);
+            if (a) {
+                usb_rpmh_send_tcs2(rsc, drv_major, a + 8U, 7U);
+                usb_rpmh_send_tcs2(rsc, drv_major, a,      rails[i].mv);
+                usb_rpmh_send_tcs2(rsc, drv_major, a + 4U, 1U);
+            }
+        }
+        usb_delay_ms(5);
+    }
+    if (rsc) MmUnmapIoSpace((PVOID)rsc, 0x3000U);
+    if (cdb) MmUnmapIoSpace((PVOID)cdb, 0x20000U);
+}
+
+static BOOLEAN usb_qmp_program(volatile void *gcc, volatile void *qmp, BOOLEAN reverse, BOOLEAN glitchless_mux) {
+    if (!gcc || !qmp) return FALSE;
+
+    if (glitchless_mux) {
+        /* Keep DWC3 PIPE clock alive on BI_TCXO during live orientation flip */
+        usb_rmw32(gcc, 0x3906CU, 3U, 2U);
+        usb_delay_us(50);
+    }
+
+    if ((mmio_read32(gcc, 0x50018U) & (1U << 31)) == 0U) {
+        usb_rmw32(gcc, 0x50018U, 1U, 0U);
+        for (int t = 0; t < 500; t++) {
+            if (mmio_read32(gcc, 0x50018U) & (1U << 31)) break;
+            usb_delay_us(20);
+        }
+    }
+    mmio_write32(gcc, 0x50000U, 1U);
+    mmio_write32(gcc, 0x50008U, 1U);
+    usb_delay_us(150);
+    mmio_write32(gcc, 0x50008U, 0U);
+    mmio_write32(gcc, 0x50004U, 0U);
+    mmio_write32(gcc, 0x50000U, 0U);
+    usb_delay_us(150);
+
+    usb_rmw32(gcc, 0x39060U, 1U, 1U);
+    usb_rmw32(gcc, 0x39064U, 1U, 1U);
+    if (!glitchless_mux) {
+        usb_rmw32(gcc, 0x3906CU, 3U, 0U);
+    }
+    usb_rmw32(gcc, 0x39068U, 1U, 1U);
+
+    usb_rmw32(qmp, 0x0008U, 1U, 1U);
+    usb_rmw32(qmp, 0x001CU, 0x0FU, 0x0FU);
+    mmio_write32(qmp, 0x0010U, 0x02U | (reverse ? 0x01U : 0U));
+    mmio_write32(qmp, 0x0000U, 0x01U);
+    usb_rmw32(qmp, 0x001CU, 0x0CU, 0x00U);
+    usb_rmw32(qmp, 0x000CU, 0x03U, 0x00U);
+    usb_rmw32(qmp, 0x0004U, 0x01U, 0x00U);
+    usb_rmw32(qmp, 0x1C40U, 0x01U, 0x01U);
+
+    for (size_t i = 0; i < sizeof(g_usb_serdes)/sizeof(g_usb_serdes[0]); i++)
+        mmio_write32(qmp, 0x1000U + g_usb_serdes[i].off, g_usb_serdes[i].val);
+    for (size_t i = 0; i < sizeof(g_usb_tx)/sizeof(g_usb_tx[0]); i++) {
+        if (g_usb_tx[i].lanes & 1U) mmio_write32(qmp, 0x1200U + g_usb_tx[i].off, g_usb_tx[i].val);
+        if (g_usb_tx[i].lanes & 2U) mmio_write32(qmp, 0x1600U + g_usb_tx[i].off, g_usb_tx[i].val);
+    }
+    for (size_t i = 0; i < sizeof(g_usb_rx)/sizeof(g_usb_rx[0]); i++) {
+        if (g_usb_rx[i].lanes & 1U) mmio_write32(qmp, 0x1400U + g_usb_rx[i].off, g_usb_rx[i].val);
+        if (g_usb_rx[i].lanes & 2U) mmio_write32(qmp, 0x1800U + g_usb_rx[i].off, g_usb_rx[i].val);
+    }
+    for (size_t i = 0; i < sizeof(g_usb_pcs)/sizeof(g_usb_pcs[0]); i++)
+        mmio_write32(qmp, 0x1C00U + g_usb_pcs[i].off, g_usb_pcs[i].val);
+    for (size_t i = 0; i < sizeof(g_usb_pcs_usb)/sizeof(g_usb_pcs_usb[0]); i++)
+        mmio_write32(qmp, 0x1F00U + g_usb_pcs_usb[i].off, g_usb_pcs_usb[i].val);
+
+    usb_rmw32(qmp, 0x1C00U, 0x01U, 0x00U);
+    usb_rmw32(qmp, 0x1C44U, 0x03U, 0x03U);
+
+    BOOLEAN ok = FALSE;
+    for (int t = 0; t < 100; t++) {
+        if ((mmio_read32(qmp, 0x1C14U) & (1U << 6)) == 0U) { ok = TRUE; break; }
+        usb_delay_us(200);
+    }
+    if (glitchless_mux && ok) {
+        usb_rmw32(gcc, 0x3906CU, 3U, 0U);
+    }
+    return ok;
+}
+
+static void usb_cold_fallback_bringup(USB_EXT *ext, BOOLEAN reverse) {
+    usb_vote_rails_fallback();
+
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)PA_TCSR_CLKREF;
+    volatile void *tcsr = MmMapIoSpace(pa, 0x1000U, MmNonCached);
+    if (tcsr) {
+        usb_rmw32(tcsr, 0x118U, 1U, 1U);
+        usb_rmw32(tcsr, 0x108U, 1U, 1U);
+        MmUnmapIoSpace((PVOID)tcsr, 0x1000U);
+    }
+
+    /* SNPS eUSB2 HS PHY (0x088E3000) */
+    mmio_write32(ext->gcc_va, 0x12000U, 1U);
+    usb_delay_us(150);
+    mmio_write32(ext->gcc_va, 0x12000U, 0U);
+    usb_delay_us(100);
+    pa.QuadPart = (LONGLONG)PA_EUSB2_PHY;
+    volatile void *phy = MmMapIoSpace(pa, 0x1000U, MmNonCached);
+    if (phy) {
+        usb_rmw32(phy, 0x94U, (1U << 1), (1U << 1));
+        usb_rmw32(phy, 0x50U, (1U << 1), (1U << 1));
+        usb_rmw32(phy, 0x54U, (1U << 0) | (1U << 3), (1U << 0) | (1U << 3));
+        usb_rmw32(phy, 0x130U, (1U << 2), (1U << 2));
+        usb_rmw32(phy, 0x98U, (1U << 6), 0U);
+        usb_rmw32(phy, 0xB8U, (1U << 0), (1U << 0));
+        usb_rmw32(phy, 0x54U, (7U << 4), (4U << 4)); /* FSEL_38_4_MHZ_VAL = 0x4 */
+        usb_rmw32(phy, 0x5CU, 0xFFU, 0xC8U);          /* DIV_7_0_38_4_MHZ_VAL = 0xC8 */
+        usb_rmw32(phy, 0x60U, 0x0FU, 0x00U);          /* DIV_11_8_38_4_MHZ_VAL = 0x0 */
+        usb_rmw32(phy, 0x60U, 0xF0U, 0x00U);          /* PLL_REF_DIV = 0x0 */
+        usb_rmw32(phy, 0x58U, 0xFEU, 0x00U);
+        usb_rmw32(phy, 0x68U, 0xFCU, (0x8U << 2));
+        usb_rmw32(phy, 0x68U, 0x03U, 0x01U);
+        usb_rmw32(phy, 0x6CU, 0x1FU, 0x10U);
+        usb_rmw32(phy, 0x70U, 0x07U, 0x00U);
+        usb_rmw32(phy, 0x6CU, 0xC0U, (0x1U << 6));
+        usb_rmw32(phy, 0x64U, (1U << 4), (1U << 4));
+        usb_rmw32(phy, 0x7CU, 0x07U, 0x00U);
+        usb_rmw32(phy, 0x7CU, (3U << 5), (2U << 5));
+        usb_rmw32(phy, 0x7CU, (3U << 3), (1U << 3));
+        usb_rmw32(phy, 0x78U, (7U << 3), (3U << 3));
+        usb_rmw32(phy, 0x78U, (3U << 6), 0x00U);
+        usb_rmw32(phy, 0x64U, (1U << 3) | (1U << 2), (1U << 3) | (1U << 2));
+        usb_rmw32(phy, 0x3CU, (1U << 0), (1U << 0));
+        usb_rmw32(phy, 0x54U, (1U << 1), (1U << 1));
+        usb_rmw32(phy, 0x54U, (1U << 2), 0U);
+        usb_rmw32(phy, 0x50U, (1U << 1), 0U);
+        usb_rmw32(phy, 0x64U, (1U << 3), 0U);
+        usb_rmw32(phy, 0x94U, (1U << 1), 0U);
+        MmUnmapIoSpace((PVOID)phy, 0x1000U);
+    }
+
+    (void)usb_qmp_program(ext->gcc_va, ext->qmp_va, reverse, FALSE);
+
+    pa.QuadPart = (LONGLONG)PA_QSCRATCH_PAGE;
+    volatile void *qs = MmMapIoSpace(pa, 0x1000U, MmNonCached);
+    if (qs) {
+        usb_rmw32(qs, 0x808U, (1U << 0) | (1U << 3) | (1U << 8), 0U);
+        MmUnmapIoSpace((PVOID)qs, 0x1000U);
+    }
+
+    if (ext->dwc3_va) {
+        usb_rmw32(ext->dwc3_va, 0xC110U, (1U << 11), (1U << 11));
+        usb_rmw32(ext->dwc3_va, 0xC200U, (1U << 31), (1U << 31));
+        usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), (1U << 31));
+        usb_delay_ms(50);
+        usb_rmw32(ext->dwc3_va, 0xC200U, (1U << 31), 0U);
+        usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), 0U);
+        usb_delay_ms(50);
+        usb_rmw32(ext->dwc3_va, 0xC110U, (1U << 11), 0U);
+        usb_rmw32(ext->dwc3_va, 0xC200U, (1U << 6) | (1U << 8), 0U);
+        usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 17) | (1U << 27), 0U);
+        usb_rmw32(ext->dwc3_va, 0xC11CU, (1U << 17) | (1U << 16), (1U << 17) | (1U << 16));
+        usb_rmw32(ext->dwc3_va, 0xD024U, (1U << 10), (1U << 10));
+        usb_rmw32(ext->dwc3_va, 0xC110U, (3U << 12), (1U << 12));
+        usb_delay_ms(20);
+        for (int t = 0; t < 200; t++) {
+            if ((mmio_read32(ext->dwc3_va, 0x24U) & (1U << 11)) == 0U) break;
+            usb_delay_ms(5);
+        }
+    }
+    ext->fallback_ran = TRUE;
+}
+
+static void ps5169_full_configure(volatile void *i2c, BOOLEAN reverse) {
+    static const uint8_t cfg_seq[][2] = {
+        {0x9D,0x80}, {0xFF,10}, {0x9D,0x00}, {0x40,0x80},
+        {0xA0,0x02}, {0x8D,0x01}, {0x90,0x01},
+        {0x51,0x87}, {0x50,0x20}, {0x54,0x11}, {0x5D,0x66}, {0x52,0x50},
+        {0x55,0x00}, {0x56,0x00}, {0x57,0x00}, {0x58,0x00}, {0x59,0x00},
+        {0x5A,0x00}, {0x5B,0x00}, {0x5E,0x06}, {0x5F,0x00}, {0x60,0x00},
+        {0x61,0x03}, {0x65,0x40}, {0x66,0x00}, {0x67,0x03}, {0x75,0x0C},
+        {0x77,0x00}, {0x78,0x7C}
+    };
+    for (size_t i = 0; i < sizeof(cfg_seq)/sizeof(cfg_seq[0]); i++) {
+        if (cfg_seq[i][0] == 0xFFU) { usb_delay_ms(cfg_seq[i][1]); continue; }
+        uint8_t buf[2] = { cfg_seq[i][0], cfg_seq[i][1] };
+        (void)geni_i2c_write(i2c, SHENG_I2C_PS5169_ADDR, buf, 2U);
+    }
+    uint8_t mode_cmd[2] = { 0x40U, reverse ? 0xD0U : 0xC0U };
+    (void)geni_i2c_write(i2c, SHENG_I2C_PS5169_ADDR, mode_cmd, 2U);
+}
+
+static BOOLEAN usb_spmi_chn_wr8(volatile void *chn, uint8_t reg, uint8_t val) {
+    mmio_write32(chn, 0x10U, (uint32_t)val);
+    mmio_write32(chn, 0x00U, ((uint32_t)reg << 4));
+    for (uint32_t i = 0; i < 1000U; i++) {
+        uint32_t st = mmio_read32(chn, 0x08U);
+        if (st & 1U) return (st & 0xEU) == 0U;
+        KeStallExecutionProcessor(2);
+    }
+    return FALSE;
+}
+
+static UCHAR usb_init_eusb2_repeater_host(void) {
+    /* PM8550B eUSB2 Repeater (SPMI v7 PPID 0x7FD, APPS-owned APID):
+     * Enable, apply SM8550 tuning, and set Host-mode 19.2 MHz clock override (0xE8/0xED = 0x40)
+     * per mainline phy-qcom-eusb2-repeater.c (fixes USB 2.0 HS Port Reset failure in Host mode). */
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)PA_SPMI_CORE;   volatile void *sc = MmMapIoSpace(pa, 0x4000U, MmNonCached);
+    pa.QuadPart = (LONGLONG)PA_SPMI_CNFG;   volatile void *sn = MmMapIoSpace(pa, 0x2000U, MmNonCached);
+    UCHAR ok = 0U;
+    int32_t found = -1;
+    if (sc && sn) {
+        uint32_t ver = mmio_read32(sc, 0x00U);
+        uint32_t apids = mmio_read32(sc, 0x04U) & 0x7FFU;
+        if ((ver & 0xF0000000U) == 0x70000000U && apids <= 1024U) {
+            for (uint32_t i = 0; i < apids; i++) {
+                uint32_t m = mmio_read32(sc, 0x2000U + 4U * i);
+                if (!m || (((m >> 8) & 0xFFFU) != 0x7FDU)) continue;
+                if ((mmio_read32(sn, 4U * i) & 7U) == 0U) { found = (int32_t)i; break; }
+            }
+        }
+    }
+    if (sn) MmUnmapIoSpace((PVOID)sn, 0x2000U);
+    if (sc) MmUnmapIoSpace((PVOID)sc, 0x4000U);
+    if (found >= 0) {
+        pa.QuadPart = (LONGLONG)(PA_SPMI_CHNLS + (uint64_t)found * 0x1000ULL);
+        volatile void *chn = MmMapIoSpace(pa, 0x1000U, MmNonCached);
+        if (chn) {
+            BOOLEAN w = usb_spmi_chn_wr8(chn, 0x46U, 0x80U)
+                     && usb_spmi_chn_wr8(chn, 0x51U, 0x08U)
+                     && usb_spmi_chn_wr8(chn, 0x54U, 0x03U)
+                     && usb_spmi_chn_wr8(chn, 0x57U, 0x05U)
+                     && usb_spmi_chn_wr8(chn, 0xE8U, 0x40U)
+                     && usb_spmi_chn_wr8(chn, 0xEDU, 0x40U);
+            ok = w ? 1U : 0U;
+            MmUnmapIoSpace((PVOID)chn, 0x1000U);
+        }
+    }
+    return ok;
+}
+
+static void usb_flush_log(USB_EXT *ext) {
+    klog_reset(&g_UsbLog);
+    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.4.0 (DWC3 + eUSB2 Repeater + QMP USB3 + Parade PS5169 @0x28) ===\r\n");
+    klog_str(&g_UsbLog, "USB30_MSTR_CBCR="); klog_hex32(&g_UsbLog, ext->usb_mstr_cbcr);
+    klog_str(&g_UsbLog, " PIPE_CBCR="); klog_hex32(&g_UsbLog, ext->pipe_cbcr);
+    klog_str(&g_UsbLog, " DWC3_GSNPSID="); klog_hex32(&g_UsbLog, ext->snps_id);
+    klog_str(&g_UsbLog, " FALLBACK="); klog_u32(&g_UsbLog, ext->fallback_ran ? 1U : 0U);
+    klog_str(&g_UsbLog, " RPTR_HOST="); klog_u32(&g_UsbLog, ext->rptr_ok);
+    klog_nl(&g_UsbLog);
+    klog_str(&g_UsbLog, "PS5169_OK="); klog_u32(&g_UsbLog, ext->ps5169_ok ? 1U : 0U);
+    klog_str(&g_UsbLog, " mode_0x40=0x"); klog_hex8(&g_UsbLog, ext->ps5169_mode);
+    klog_str(&g_UsbLog, " cfg_0x8D=0x"); klog_hex8(&g_UsbLog, ext->ps5169_cfg);
+    if (ext->tlmm_va) {
+        klog_str(&g_UsbLog, " gpio7_en="); klog_u32(&g_UsbLog, sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_RESET) ? 1U : 0U);
+        klog_str(&g_UsbLog, " gpio11_ori="); klog_u32(&g_UsbLog, ext->orient);
+    }
+    klog_str(&g_UsbLog, " ori_flips="); klog_u32(&g_UsbLog, ext->ori_flips);
+    klog_str(&g_UsbLog, " cmd="); klog_hex32(&g_UsbLog, ext->last_usbcmd);
+    klog_str(&g_UsbLog, " p1="); klog_hex32(&g_UsbLog, ext->last_portsc1);
+    klog_nl(&g_UsbLog);
+    klog_flush(&g_UsbLog, g_UsbLogPath);
+}
+
+static VOID NTAPI UsbOrientThread(PVOID Context) {
+    USB_EXT *ext = (USB_EXT *)Context;
+    while (!__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) {
+        LARGE_INTEGER wait20ms;
+        wait20ms.QuadPart = -200000LL; /* 20 ms fast poll (< USB 100 ms attach debounce) */
+        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait20ms);
+        if (__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) break;
+        if (!ext->tlmm_va) continue;
+
+        UCHAR cur = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
+        if (cur == ext->orient) continue;
+
+        /* 15 ms debounce before switching SuperSpeed lanes (total latency ~35 ms -> zero USB2 jump) */
+        LARGE_INTEGER wait15ms;
+        wait15ms.QuadPart = -150000LL;
+        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait15ms);
+        if (__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) break;
+
+        UCHAR confirm = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
+        if (confirm != cur || confirm == ext->orient) continue;
+
+        BOOLEAN rev = (confirm != 0U);
+        if (ext->i2c0_va && ext->ps5169_ok) {
+            uint8_t mode_cmd[2] = { 0x40U, rev ? 0xD0U : 0xC0U };
+            if (NT_SUCCESS(geni_i2c_write(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, mode_cmd, 2U))) {
+                ext->ps5169_mode = mode_cmd[1];
+            }
+        }
+        if (ext->gcc_va && ext->qmp_va) {
+            (void)usb_qmp_program(ext->gcc_va, ext->qmp_va, rev, TRUE);
+            ext->pipe_cbcr = mmio_read32(ext->gcc_va, 0x39068U);
+        }
+        /* Re-sync DWC3 PIPE3 interface & kick xHCI USB3 port (PORTSC1 WPR) only when attaching/unlinked */
+        if (ext->dwc3_va) {
+            usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), (1U << 31)); /* GUSB3PIPECTL.PHYSOFTRST = 1 */
+            usb_delay_ms(5);
+            usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), 0U);         /* GUSB3PIPECTL.PHYSOFTRST = 0 */
+            usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 17) | (1U << 27), 0U);
+            usb_rmw32(ext->dwc3_va, 0xC11CU, (1U << 17) | (1U << 16), (1U << 17) | (1U << 16));
+            usb_rmw32(ext->dwc3_va, 0xD024U, (1U << 10), (1U << 10)); /* FORCE_GEN1 (5 Gbps) */
+            usb_delay_ms(5);
+            ext->last_usbcmd = mmio_read32(ext->dwc3_va, 0x20U);
+            uint32_t p0 = mmio_read32(ext->dwc3_va, 0x420U);
+            uint32_t p1 = mmio_read32(ext->dwc3_va, 0x430U);
+            if ((p1 & (1U << 9)) == 0U) {
+                mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9));
+                usb_delay_ms(10);
+                p1 = mmio_read32(ext->dwc3_va, 0x430U);
+            }
+            /* Only fire WPR if SS port is not already enabled and a device is attaching (avoid spurious WPR on unplug) */
+            if ((p1 & 3U) != 3U && (rev || (p0 & 1U) || (p1 & 1U))) {
+                mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9) | (1U << 31));
+                usb_delay_ms(100);
+            }
+            ext->last_portsc1 = mmio_read32(ext->dwc3_va, 0x430U);
+        }
+        ext->orient = confirm;
+        ext->ori_flips++;
+        usb_flush_log(ext);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 static void usb_cleanup_hw(USB_EXT *ext) {
+    __atomic_store_n(&ext->stop_flag, 1, __ATOMIC_RELEASE);
+    if (ext->started) {
+        KeSetEvent(&ext->stop_event, 0, FALSE);
+    }
+    if (ext->thread_obj) {
+        KeWaitForSingleObject(ext->thread_obj, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(ext->thread_obj);
+        ext->thread_obj = NULL;
+    }
     ext->started = FALSE;
+    if (ext->qmp_va)  { MmUnmapIoSpace((PVOID)ext->qmp_va, 0x3000U); ext->qmp_va = NULL; }
     if (ext->i2c0_va) { MmUnmapIoSpace((PVOID)ext->i2c0_va, SM8550_QUP_SE_STRIDE); ext->i2c0_va = NULL; }
     if (ext->dwc3_va) { MmUnmapIoSpace((PVOID)ext->dwc3_va, 0x10000U); ext->dwc3_va = NULL; }
     if (ext->tlmm_va) { MmUnmapIoSpace((PVOID)ext->tlmm_va, SM8550_SZ_TLMM); ext->tlmm_va = NULL; }
-    if (ext->gcc_va)  { MmUnmapIoSpace((PVOID)ext->gcc_va, 0x60000U); ext->gcc_va = NULL; }
+    if (ext->gcc_va)  { MmUnmapIoSpace((PVOID)ext->gcc_va, 0x70000U); ext->gcc_va = NULL; }
 }
 
 static NTSTATUS UsbPower(PDEVICE_OBJECT Dev, PIRP Irp) {
@@ -70,32 +555,59 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
             if (NT_SUCCESS(st) && !ext->started) {
                 PHYSICAL_ADDRESS gcc_pa; gcc_pa.QuadPart = (LONGLONG)SM8550_PA_GCC;
                 PHYSICAL_ADDRESS tlmm_pa; tlmm_pa.QuadPart = (LONGLONG)SM8550_PA_TLMM;
-                ext->gcc_va = MmMapIoSpace(gcc_pa, 0x60000U, MmNonCached);
+                PHYSICAL_ADDRESS qmp_pa; qmp_pa.QuadPart = (LONGLONG)PA_QMP_USB3_PHY;
+                ext->gcc_va = MmMapIoSpace(gcc_pa, 0x70000U, MmNonCached);
                 ext->tlmm_va = MmMapIoSpace(tlmm_pa, SM8550_SZ_TLMM, MmNonCached);
+                ext->qmp_va = MmMapIoSpace(qmp_pa, 0x3000U, MmNonCached);
+
+                if (ext->tlmm_va) {
+                    ext->orient = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
+                }
 
                 if (ext->gcc_va) {
                     ext->usb_mstr_cbcr = mmio_read32(ext->gcc_va, SM8550_GCC_USB30_PRIM_MSTR_CBCR);
+                    ext->pipe_cbcr = mmio_read32(ext->gcc_va, 0x39068U);
                     if (geni_gcc_clock_ready(ext->gcc_va, SM8550_GCC_USB30_PRIM_MSTR_CBCR)) {
                         PHYSICAL_ADDRESS pa; pa.QuadPart = (LONGLONG)SM8550_PA_USB0_DWC3;
                         ext->dwc3_va = MmMapIoSpace(pa, 0x10000U, MmNonCached);
-                        if (ext->dwc3_va) ext->snps_id = mmio_read32(ext->dwc3_va, DWC3_GSNPSID);
+                        if (ext->dwc3_va) {
+                            ext->snps_id = mmio_read32(ext->dwc3_va, DWC3_GSNPSID);
+                            /* Enforce SM8550 Host stability quirks (ParkMode off + USB 3.2 Gen 1 5 Gbps) */
+                            usb_rmw32(ext->dwc3_va, 0xC200U, (1U << 6) | (1U << 8), 0U);
+                            usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 17) | (1U << 27), 0U);
+                            usb_rmw32(ext->dwc3_va, 0xC11CU, (1U << 17) | (1U << 16), (1U << 17) | (1U << 16));
+                            usb_rmw32(ext->dwc3_va, 0xD024U, (1U << 10), (1U << 10));
+                        }
+                    }
+
+                    /* Ensure PM8550B eUSB2 Repeater is in Host mode & QSCRATCH HS VBUS override is cleared */
+                    ext->rptr_ok = usb_init_eusb2_repeater_host();
+                    {
+                        PHYSICAL_ADDRESS qspa; qspa.QuadPart = (LONGLONG)PA_QSCRATCH_PAGE;
+                        volatile void *qs = MmMapIoSpace(qspa, 0x1000U, MmNonCached);
+                        if (qs) {
+                            usb_rmw32(qs, 0x810U, (1U << 20) | (1U << 28), 0U);
+                            MmUnmapIoSpace((PVOID)qs, 0x1000U);
+                        }
+                    }
+
+                    /* Fallback USB2+USB3 PHY bring-up when booted from older UEFI without ShengUsb3ColdBootInit */
+                    BOOLEAN pipe_halted = (ext->pipe_cbcr & (1U << 31)) != 0U;
+                    BOOLEAN phy_in_reset = (mmio_read32(ext->gcc_va, 0x50000U) & 1U) != 0U;
+                    if (pipe_halted || phy_in_reset) {
+                        usb_cold_fallback_bringup(ext, ext->orient != 0U);
+                        ext->pipe_cbcr = mmio_read32(ext->gcc_va, 0x39068U);
                     }
 
                     /* Configure i2c0 (QUP1 SE0: GPIO 28 SDA, GPIO 29 SCL, func=1 qup1_se0, pull-up) */
                     if (ext->tlmm_va) {
                         sm8550_gpio_cfg(ext->tlmm_va, 28U, 1U, 0U, TLMM_PULL_UP, FALSE);
                         sm8550_gpio_cfg(ext->tlmm_va, 29U, 1U, 0U, TLMM_PULL_UP, FALSE);
-                    }
-                    /* Release Parade PS5169 enable (GPIO 7 HIGH, active-high mi,ps5169-enable) before I2C probe */
-                    if (ext->tlmm_va) {
                         sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, 0U, 0U, TLMM_PULL_NONE, TRUE);
                         sm8550_gpio_write(ext->tlmm_va, SHENG_GPIO_PS5169_RESET, TRUE);
-                        LARGE_INTEGER delay;
-                        delay.QuadPart = -250000LL; /* 25 ms at PASSIVE_LEVEL */
-                        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+                        usb_delay_ms(20);
                     }
 
-                    /* Vote QUP1 + SE0 clocks and probe Parade PS5169 @ 0x28 on i2c0 (with retry matching Linux ps5169.ko) */
                     static const uint32_t qup1_s0_halts[5] = {
                         SM8550_GCC_QUP1_M_AHB_CBCR, SM8550_GCC_QUP1_S_AHB_CBCR,
                         SM8550_GCC_QUP1_CORE_CBCR, SM8550_GCC_QUP1_CORE2X_CBCR,
@@ -109,50 +621,55 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         ext->i2c0_va = MmMapIoSpace(i2c_pa, SM8550_QUP_SE_STRIDE, MmNonCached);
                         if (ext->i2c0_va) {
                             uint32_t fw_rev = mmio_read32(ext->i2c0_va, GENI_FW_REVISION);
-                            /* Mainline qcom-geni-se.h: FW_REV_PROTOCOL_MSK = GENMASK(15, 8) */
                             uint32_t proto = (fw_rev >> 8) & 0xFFU;
                             if (proto == GENI_PROTO_I2C) {
                                 geni_setup_fifo_packing(ext->i2c0_va);
                                 geni_setup_i2c_100khz(ext->i2c0_va);
                                 for (ULONG attempt = 0; attempt < 3U && !ext->ps5169_ok; attempt++) {
-                                    uint8_t reg_mode = 0x40U;
-                                    uint8_t val = 0U;
+                                    uint8_t reg_mode = 0x40U, val = 0U;
                                     if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_mode, 1U, &val, 1U))) {
                                         ext->ps5169_mode = val;
                                         ext->ps5169_ok = TRUE;
                                         break;
                                     }
-                                    LARGE_INTEGER retryDelay;
-                                    retryDelay.QuadPart = -250000LL; /* 25 ms */
-                                    KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+                                    usb_delay_ms(25);
                                 }
                                 if (ext->ps5169_ok) {
-                                    uint8_t reg_cfg = 0x8DU;
-                                    uint8_t val = 0U;
+                                    uint8_t reg_cfg = 0x8DU, val = 0U;
                                     if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_cfg, 1U, &val, 1U))) {
                                         ext->ps5169_cfg = val;
                                     }
+                                    uint8_t want_mode = (ext->orient != 0U) ? 0xD0U : 0xC0U;
+                                    if (ext->ps5169_cfg != 0x01U) {
+                                        ps5169_full_configure(ext->i2c0_va, ext->orient != 0U);
+                                    } else if (ext->ps5169_mode != want_mode) {
+                                        uint8_t mode_cmd[2] = { 0x40U, want_mode };
+                                        (void)geni_i2c_write(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, mode_cmd, 2U);
+                                    }
+                                    /* Read back final mode & cfg */
+                                    uint8_t r40 = 0x40U, r8d = 0x8DU;
+                                    (void)geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &r40, 1U, &ext->ps5169_mode, 1U);
+                                    (void)geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &r8d, 1U, &ext->ps5169_cfg, 1U);
                                 }
                             }
                         }
                     }
                 }
+
+                KeInitializeEvent(&ext->stop_event, NotificationEvent, FALSE);
+                __atomic_store_n(&ext->stop_flag, 0, __ATOMIC_RELEASE);
                 ext->started = TRUE;
 
-                klog_reset(&g_UsbLog);
-                klog_str(&g_UsbLog, "=== WinQcomUsb v2.1.1.0 (DWC3 + Parade PS5169 @0x28) ===\r\n");
-                klog_str(&g_UsbLog, "USB30_MSTR_CBCR="); klog_hex32(&g_UsbLog, ext->usb_mstr_cbcr);
-                klog_str(&g_UsbLog, " DWC3_GSNPSID="); klog_hex32(&g_UsbLog, ext->snps_id);
-                klog_nl(&g_UsbLog);
-                klog_str(&g_UsbLog, "PS5169_OK="); klog_u32(&g_UsbLog, ext->ps5169_ok ? 1U : 0U);
-                klog_str(&g_UsbLog, " mode_0x40=0x"); klog_hex8(&g_UsbLog, ext->ps5169_mode);
-                klog_str(&g_UsbLog, " cfg_0x8D=0x"); klog_hex8(&g_UsbLog, ext->ps5169_cfg);
-                if (ext->tlmm_va) {
-                    klog_str(&g_UsbLog, " gpio7_rst="); klog_u32(&g_UsbLog, sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_RESET) ? 1U : 0U);
-                    klog_str(&g_UsbLog, " gpio11_ori="); klog_u32(&g_UsbLog, sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U);
+                HANDLE hTh = NULL;
+                if (NT_SUCCESS(PsCreateSystemThread(&hTh, 0x001F03FFU, NULL, NULL, NULL, UsbOrientThread, ext))) {
+                    PVOID obj = NULL;
+                    if (NT_SUCCESS(ObReferenceObjectByHandle(hTh, 0x001F03FFU, NULL, KernelMode, &obj, NULL))) {
+                        ext->thread_obj = obj;
+                    }
+                    ZwClose(hTh);
                 }
-                klog_nl(&g_UsbLog);
-                klog_flush(&g_UsbLog, g_UsbLogPath);
+
+                usb_flush_log(ext);
             }
         }
         Irp->IoStatus.Status = st;
