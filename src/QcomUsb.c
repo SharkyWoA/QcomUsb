@@ -20,6 +20,14 @@
 #define PA_EUSB2_PHY            0x088E3000ULL
 #define PA_QMP_USB3_PHY         0x088E8000ULL
 #define PA_QSCRATCH_PAGE        0x0A6F8000ULL
+#define PA_DISP_CC              0x0AF00000ULL
+#define SZ_DISP_CC              0x00010000U
+#define DISP_CC_MDSS_CORE_GDSCR 0x00008004U
+#define DISP_CC_MDSS_AHB_CBCR   0x00008020U
+#define DISP_CC_DPTX0_LINK_CBCR 0x00008040U
+#define DISP_CC_DPTX0_PIX0_CBCR 0x00008050U
+#define DP_ALTMODE_MAGIC        0x5AU
+#define DP_ALTMODE_REQ_RESYNC   0x5A525359U
 #define PA_SPMI_CORE            0x0C400000ULL
 #define PA_SPMI_CNFG            0x0C42D000ULL
 #define PA_SPMI_OBSRVR          0x0C440000ULL
@@ -44,6 +52,13 @@ typedef struct _USB_EXT {
     volatile void *dwc3_va;
     volatile void *i2c0_va;
     volatile void *qmp_va;
+    volatile void *dispcc_va;
+    PCALLBACK_OBJECT dp_alt_cb_obj;
+    PVOID          dp_alt_cb_reg;
+    volatile LONG  dp_altmode_active;
+    volatile LONGLONG dp_exit_qpc;
+    LONGLONG       qpc_freq;
+    ULONG          dp_defer_cnt;
     KEVENT         stop_event;
     PVOID          thread_obj;
     volatile LONG  stop_flag;
@@ -114,6 +129,68 @@ static void usb_delay_us(uint32_t us) {
 }
 
 static void usb_delay_ms(uint32_t ms) { usb_delay_us(ms * 1000U); }
+
+static VOID NTAPI UsbDpAltModeCallback(PVOID Context, PVOID Arg1, PVOID Arg2) {
+    USB_EXT *ext = (USB_EXT *)Context;
+    ULONG packed = (ULONG)(ULONG_PTR)Arg1;
+    (void)Arg2;
+    if (!ext || ((packed >> 24) & 0xFFU) != DP_ALTMODE_MAGIC) return;
+    ULONG mux = (packed >> 6) & 0x0FU;
+    ULONG pin = (packed >> 10) & 0x3FU;
+    LONG active = (mux >= 2U && pin != 0U) ? 1L : 0L;
+    LONG prev = __atomic_exchange_n(&ext->dp_altmode_active, active, __ATOMIC_ACQ_REL);
+    if (prev != 0L && active == 0L) {
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        __atomic_store_n(&ext->dp_exit_qpc, now.QuadPart, __ATOMIC_RELEASE);
+    }
+}
+
+/*
+ * Strict SM8550 QMP USB3-DP Combo PHY & PS5169 coexistence gate:
+ * NEVER assert GCC_USB3_DP_PHY_PRIM_BCR (0x50000), touch QMP COMBO PHY (0x088E8000),
+ * or race QUP1 SE0 I2C (PS5169 @0x28) while DisplayPort Alt-Mode is active or tearing down!
+ * Asserting GCC 0x50000 while DISP_CC DPTX0 LINK/PIXEL0 clocks are parented to DP0 PHY PLL
+ * deadlocks the SM8550 MDSS/NoC fabric and triggers an immediate hardware SoC reset.
+ */
+static BOOLEAN usb_is_dp_phy_busy(USB_EXT *ext) {
+    if (!ext) return FALSE;
+    if (__atomic_load_n(&ext->dp_altmode_active, __ATOMIC_ACQUIRE) != 0L) {
+        return TRUE;
+    }
+    LONGLONG exit_qpc = __atomic_load_n(&ext->dp_exit_qpc, __ATOMIC_ACQUIRE);
+    if (exit_qpc > 0 && ext->qpc_freq > 0) {
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        LONGLONG grace_ticks = (ext->qpc_freq * 250LL) / 1000LL; /* 250 ms post-unplug teardown guard */
+        if (now.QuadPart >= exit_qpc && (now.QuadPart - exit_qpc) < grace_ticks) {
+            return TRUE;
+        }
+    }
+    /* Hardware ownership check: QPHY_V3_DP_COM_PHY_MODE_CTRL bit 1 (QMP_DP_COM_DP_MODE) */
+    if (ext->gcc_va && ext->qmp_va) {
+        ULONG gdscr = mmio_read32(ext->gcc_va, 0x50018U);
+        ULONG comAux = mmio_read32(ext->gcc_va, 0x39064U);
+        if ((gdscr & (1U << 31)) != 0U && (comAux & (1U << 31)) == 0U) {
+            ULONG phyMode = mmio_read32(ext->qmp_va, 0x0000U);
+            if ((phyMode & 0x02U) != 0U) {
+                return TRUE;
+            }
+        }
+    }
+    /* Clock-tree check: DISP_CC DPTX0 LINK or PIXEL0 branch still live (CLK_OFF == 0) */
+    if (ext->dispcc_va) {
+        ULONG gdscr = mmio_read32(ext->dispcc_va, DISP_CC_MDSS_CORE_GDSCR);
+        ULONG ahb   = mmio_read32(ext->dispcc_va, DISP_CC_MDSS_AHB_CBCR);
+        if ((gdscr & 0x80000007U) == 0x80000000U && (ahb & 0x80000001U) == 0x00000001U) {
+            ULONG linkCbcr = mmio_read32(ext->dispcc_va, DISP_CC_DPTX0_LINK_CBCR);
+            ULONG pix0Cbcr = mmio_read32(ext->dispcc_va, DISP_CC_DPTX0_PIX0_CBCR);
+            if ((linkCbcr & 0x80000001U) == 0x00000001U ||
+                (pix0Cbcr & 0x80000001U) == 0x00000001U) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
 
 static void usb_rmw32(volatile void *base, uint32_t off, uint32_t mask, uint32_t val) {
     uint32_t r = (mmio_read32(base, off) & ~mask) | (val & mask);
@@ -443,6 +520,7 @@ static void usb_flush_log(USB_EXT *ext) {
         klog_str(&g_UsbLog, " gpio11_ori="); klog_u32(&g_UsbLog, ext->orient);
     }
     klog_str(&g_UsbLog, " ori_flips="); klog_u32(&g_UsbLog, ext->ori_flips);
+    klog_str(&g_UsbLog, " dp_defer="); klog_u32(&g_UsbLog, ext->dp_defer_cnt);
     klog_str(&g_UsbLog, " cmd="); klog_hex32(&g_UsbLog, ext->last_usbcmd);
     klog_str(&g_UsbLog, " p1="); klog_hex32(&g_UsbLog, ext->last_portsc1);
     klog_nl(&g_UsbLog);
@@ -469,6 +547,26 @@ static VOID NTAPI UsbOrientThread(PVOID Context) {
 
         UCHAR confirm = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
         if (confirm != cur || confirm == ext->orient) continue;
+
+        /* Never reset QMP Combo PHY (GCC 0x50000) or touch PS5169 while DP Alt-Mode owns the PHY
+         * or is still draining INTF_0 + parking DISP_CC DPTX0 clocks on hot-unplug! */
+        if (usb_is_dp_phy_busy(ext)) {
+            ext->dp_defer_cnt++;
+            continue;
+        }
+        /* Extra 50 ms settle check so DP unplug callback / teardown cannot race right behind GPIO 11 */
+        {
+            LARGE_INTEGER wait50ms;
+            wait50ms.QuadPart = -500000LL;
+            KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait50ms);
+            if (__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) break;
+        }
+        if (usb_is_dp_phy_busy(ext)) {
+            ext->dp_defer_cnt++;
+            continue;
+        }
+        confirm = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
+        if (confirm == ext->orient) continue;
 
         BOOLEAN rev = (confirm != 0U);
         if (ext->i2c0_va && ext->ps5169_ok) {
@@ -522,7 +620,16 @@ static void usb_cleanup_hw(USB_EXT *ext) {
         ObDereferenceObject(ext->thread_obj);
         ext->thread_obj = NULL;
     }
+    if (ext->dp_alt_cb_reg) {
+        ExUnregisterCallback(ext->dp_alt_cb_reg);
+        ext->dp_alt_cb_reg = NULL;
+    }
+    if (ext->dp_alt_cb_obj) {
+        ObDereferenceObject(ext->dp_alt_cb_obj);
+        ext->dp_alt_cb_obj = NULL;
+    }
     ext->started = FALSE;
+    if (ext->dispcc_va) { MmUnmapIoSpace((PVOID)ext->dispcc_va, SZ_DISP_CC); ext->dispcc_va = NULL; }
     if (ext->qmp_va)  { MmUnmapIoSpace((PVOID)ext->qmp_va, 0x3000U); ext->qmp_va = NULL; }
     if (ext->i2c0_va) { MmUnmapIoSpace((PVOID)ext->i2c0_va, SM8550_QUP_SE_STRIDE); ext->i2c0_va = NULL; }
     if (ext->dwc3_va) { MmUnmapIoSpace((PVOID)ext->dwc3_va, 0x10000U); ext->dwc3_va = NULL; }
@@ -556,9 +663,32 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 PHYSICAL_ADDRESS gcc_pa; gcc_pa.QuadPart = (LONGLONG)SM8550_PA_GCC;
                 PHYSICAL_ADDRESS tlmm_pa; tlmm_pa.QuadPart = (LONGLONG)SM8550_PA_TLMM;
                 PHYSICAL_ADDRESS qmp_pa; qmp_pa.QuadPart = (LONGLONG)PA_QMP_USB3_PHY;
+                PHYSICAL_ADDRESS dispcc_pa; dispcc_pa.QuadPart = (LONGLONG)PA_DISP_CC;
+                LARGE_INTEGER qFreq;
+                (void)KeQueryPerformanceCounter(&qFreq);
+                ext->qpc_freq = qFreq.QuadPart;
                 ext->gcc_va = MmMapIoSpace(gcc_pa, 0x70000U, MmNonCached);
                 ext->tlmm_va = MmMapIoSpace(tlmm_pa, SM8550_SZ_TLMM, MmNonCached);
                 ext->qmp_va = MmMapIoSpace(qmp_pa, 0x3000U, MmNonCached);
+                ext->dispcc_va = MmMapIoSpace(dispcc_pa, SZ_DISP_CC, MmNonCached);
+
+                /* Subscribe to shared DP Alt-Mode callback & request initial state resync */
+                {
+                    UNICODE_STRING cbName, reqName;
+                    OBJECT_ATTRIBUTES oa;
+                    PCALLBACK_OBJECT reqObj = NULL;
+                    RtlInitUnicodeString(&cbName, L"\\Callback\\WinShengDpAltMode");
+                    InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&ext->dp_alt_cb_obj, &oa, TRUE, TRUE)) && ext->dp_alt_cb_obj) {
+                        ext->dp_alt_cb_reg = ExRegisterCallback(ext->dp_alt_cb_obj, UsbDpAltModeCallback, ext);
+                    }
+                    RtlInitUnicodeString(&reqName, L"\\Callback\\WinShengDpAltModeReq");
+                    InitializeObjectAttributes(&oa, &reqName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&reqObj, &oa, TRUE, TRUE)) && reqObj) {
+                        ExNotifyCallback(reqObj, (PVOID)(ULONG_PTR)DP_ALTMODE_REQ_RESYNC, NULL);
+                        ObDereferenceObject(reqObj);
+                    }
+                }
 
                 if (ext->tlmm_va) {
                     ext->orient = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
@@ -594,7 +724,7 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     /* Fallback USB2+USB3 PHY bring-up when booted from older UEFI without ShengUsb3ColdBootInit */
                     BOOLEAN pipe_halted = (ext->pipe_cbcr & (1U << 31)) != 0U;
                     BOOLEAN phy_in_reset = (mmio_read32(ext->gcc_va, 0x50000U) & 1U) != 0U;
-                    if (pipe_halted || phy_in_reset) {
+                    if ((pipe_halted || phy_in_reset) && !usb_is_dp_phy_busy(ext)) {
                         usb_cold_fallback_bringup(ext, ext->orient != 0U);
                         ext->pipe_cbcr = mmio_read32(ext->gcc_va, 0x39068U);
                     }
@@ -639,12 +769,14 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                                     if (NT_SUCCESS(geni_i2c_write_read(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, &reg_cfg, 1U, &val, 1U))) {
                                         ext->ps5169_cfg = val;
                                     }
-                                    uint8_t want_mode = (ext->orient != 0U) ? 0xD0U : 0xC0U;
-                                    if (ext->ps5169_cfg != 0x01U) {
-                                        ps5169_full_configure(ext->i2c0_va, ext->orient != 0U);
-                                    } else if (ext->ps5169_mode != want_mode) {
-                                        uint8_t mode_cmd[2] = { 0x40U, want_mode };
-                                        (void)geni_i2c_write(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, mode_cmd, 2U);
+                                    if (!usb_is_dp_phy_busy(ext)) {
+                                        uint8_t want_mode = (ext->orient != 0U) ? 0xD0U : 0xC0U;
+                                        if (ext->ps5169_cfg != 0x01U) {
+                                            ps5169_full_configure(ext->i2c0_va, ext->orient != 0U);
+                                        } else if (ext->ps5169_mode != want_mode) {
+                                            uint8_t mode_cmd[2] = { 0x40U, want_mode };
+                                            (void)geni_i2c_write(ext->i2c0_va, SHENG_I2C_PS5169_ADDR, mode_cmd, 2U);
+                                        }
                                     }
                                     /* Read back final mode & cfg */
                                     uint8_t r40 = 0x40U, r8d = 0x8DU;
