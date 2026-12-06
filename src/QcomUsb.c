@@ -299,10 +299,10 @@ static void usb_cold_fallback_bringup(USB_EXT *ext, BOOLEAN reverse) {
         usb_rmw32(phy, 0x130U, (1U << 2), (1U << 2));
         usb_rmw32(phy, 0x98U, (1U << 6), 0U);
         usb_rmw32(phy, 0xB8U, (1U << 0), (1U << 0));
-        usb_rmw32(phy, 0x54U, (7U << 4), 0U);
-        usb_rmw32(phy, 0x5CU, 0xFFU, 0x90U);
-        usb_rmw32(phy, 0x60U, 0x0FU, 0x01U);
-        usb_rmw32(phy, 0x60U, 0xF0U, 0x00U);
+        usb_rmw32(phy, 0x54U, (7U << 4), (4U << 4)); /* FSEL_38_4_MHZ_VAL = 0x4 */
+        usb_rmw32(phy, 0x5CU, 0xFFU, 0xC8U);          /* DIV_7_0_38_4_MHZ_VAL = 0xC8 */
+        usb_rmw32(phy, 0x60U, 0x0FU, 0x00U);          /* DIV_11_8_38_4_MHZ_VAL = 0x0 */
+        usb_rmw32(phy, 0x60U, 0xF0U, 0x00U);          /* PLL_REF_DIV = 0x0 */
         usb_rmw32(phy, 0x58U, 0xFEU, 0x00U);
         usb_rmw32(phy, 0x68U, 0xFCU, (0x8U << 2));
         usb_rmw32(phy, 0x68U, 0x03U, 0x01U);
@@ -428,7 +428,7 @@ static UCHAR usb_init_eusb2_repeater_host(void) {
 
 static void usb_flush_log(USB_EXT *ext) {
     klog_reset(&g_UsbLog);
-    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.3.0 (DWC3 + eUSB2 Repeater + QMP USB3 + Parade PS5169 @0x28) ===\r\n");
+    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.4.0 (DWC3 + eUSB2 Repeater + QMP USB3 + Parade PS5169 @0x28) ===\r\n");
     klog_str(&g_UsbLog, "USB30_MSTR_CBCR="); klog_hex32(&g_UsbLog, ext->usb_mstr_cbcr);
     klog_str(&g_UsbLog, " PIPE_CBCR="); klog_hex32(&g_UsbLog, ext->pipe_cbcr);
     klog_str(&g_UsbLog, " DWC3_GSNPSID="); klog_hex32(&g_UsbLog, ext->snps_id);
