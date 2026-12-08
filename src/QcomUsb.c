@@ -15,6 +15,23 @@
 #include "sm8550_tlmm.h"
 #include "sm8550_geni.h"
 #include "winsheng_klog.h"
+#include "QcomUsbOrientPolicy.h"
+
+__declspec(dllimport) NTSTATUS NTAPI KeWaitForMultipleObjects(
+    ULONG Count, PVOID Object[], ULONG WaitType, ULONG WaitReason,
+    char WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray);
+
+/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
+static const uint8_t kUsbGuidLowPowerEpoch[16] = {
+    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
+    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
+};
+
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
+static const uint8_t kUsbGuidConsoleDisplayState[16] = {
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
+    0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
+};
 
 #define PA_TCSR_CLKREF          0x01FD5000ULL
 #define PA_EUSB2_PHY            0x088E3000ULL
@@ -55,11 +72,24 @@ typedef struct _USB_EXT {
     volatile void *dispcc_va;
     PCALLBACK_OBJECT dp_alt_cb_obj;
     PVOID          dp_alt_cb_reg;
+    PCALLBACK_OBJECT usb_ev_cb_obj;
+    PVOID          usb_ev_cb_reg;
+    PCALLBACK_OBJECT batt_cb_obj;
+    PVOID          batt_cb_reg;
+    PVOID          disp_reg;
+    PVOID          lpe_reg;
     volatile LONG  dp_altmode_active;
     volatile LONGLONG dp_exit_qpc;
+    volatile LONGLONG burst_until_qpc;
+    volatile LONG  display_off;
+    volatile LONG  low_power_epoch;
+    volatile LONG  dp_defer_pending;
+    volatile ULONG last_batt_usb_online;
+    volatile ULONG wake_events;
     LONGLONG       qpc_freq;
     ULONG          dp_defer_cnt;
     KEVENT         stop_event;
+    KEVENT         orient_event;
     PVOID          thread_obj;
     volatile LONG  stop_flag;
     ULONG          snps_id;
@@ -130,6 +160,20 @@ static void usb_delay_us(uint32_t us) {
 
 static void usb_delay_ms(uint32_t ms) { usb_delay_us(ms * 1000U); }
 
+static void usb_kick_burst(USB_EXT *ext, uint64_t duration_ms) {
+    if (!ext || !ext->started) return;
+    if (ext->qpc_freq > 0) {
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        LONGLONG target = now.QuadPart + (LONGLONG)((duration_ms * (uint64_t)ext->qpc_freq) / 1000ULL);
+        LONGLONG cur = __atomic_load_n(&ext->burst_until_qpc, __ATOMIC_ACQUIRE);
+        if (target > cur) {
+            __atomic_store_n(&ext->burst_until_qpc, target, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_fetch_add(&ext->wake_events, 1U, __ATOMIC_RELAXED);
+    KeSetEvent(&ext->orient_event, 0, FALSE);
+}
+
 static VOID NTAPI UsbDpAltModeCallback(PVOID Context, PVOID Arg1, PVOID Arg2) {
     USB_EXT *ext = (USB_EXT *)Context;
     ULONG packed = (ULONG)(ULONG_PTR)Arg1;
@@ -143,6 +187,58 @@ static VOID NTAPI UsbDpAltModeCallback(PVOID Context, PVOID Arg1, PVOID Arg2) {
         LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
         __atomic_store_n(&ext->dp_exit_qpc, now.QuadPart, __ATOMIC_RELEASE);
     }
+    if (prev != active) {
+        usb_kick_burst(ext, QCOMUSB_BURST_WINDOW_MS);
+    }
+}
+
+static VOID NTAPI UsbEventCallback(PVOID Context, PVOID Arg1, PVOID Arg2) {
+    USB_EXT *ext = (USB_EXT *)Context;
+    (void)Arg1; (void)Arg2;
+    if (!ext) return;
+    usb_kick_burst(ext, QCOMUSB_BURST_WINDOW_MS);
+}
+
+static VOID NTAPI UsbBattmgrCallback(PVOID Context, PVOID Arg1, PVOID Arg2) {
+    USB_EXT *ext = (USB_EXT *)Context;
+    const uint32_t *snap = (const uint32_t *)Arg1;
+    (void)Arg2;
+    if (!ext || !snap) return;
+    /* WINSHENG_BATTMGR_SNAPSHOT: Magic=0x53424D31 at dword 0, UsbOnline at byte offset 80 (dword 20).
+     * Wake only on UsbOnline transition so periodic 5s telemetry never wakes UsbOrientThread! */
+    if (snap[0] == 0x53424D31U) {
+        ULONG usb_on = snap[20] ? 1U : 0U;
+        ULONG prev = __atomic_exchange_n(&ext->last_batt_usb_online, usb_on, __ATOMIC_ACQ_REL);
+        if (prev != 0xFFFFFFFFU && prev != usb_on) {
+            usb_kick_burst(ext, QCOMUSB_BURST_WINDOW_MS);
+        }
+    }
+}
+
+static NTSTATUS NTAPI UsbDisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    USB_EXT *ext = (USB_EXT *)Context;
+    (void)SettingGuid;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG st = *(const ULONG *)Value;
+    LONG off = (st == 0U) ? 1L : 0L;
+    LONG prev = __atomic_exchange_n(&ext->display_off, off, __ATOMIC_ACQ_REL);
+    if (prev != off && off == 0L) {
+        usb_kick_burst(ext, QCOMUSB_BURST_WINDOW_MS);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI UsbLowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    USB_EXT *ext = (USB_EXT *)Context;
+    (void)SettingGuid;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG st = *(const ULONG *)Value;
+    LONG lpe = (st != 0U) ? 1L : 0L;
+    LONG prev = __atomic_exchange_n(&ext->low_power_epoch, lpe, __ATOMIC_ACQ_REL);
+    if (prev != lpe && lpe == 0L) {
+        usb_kick_burst(ext, QCOMUSB_BURST_WINDOW_MS);
+    }
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -505,7 +601,7 @@ static UCHAR usb_init_eusb2_repeater_host(void) {
 
 static void usb_flush_log(USB_EXT *ext) {
     klog_reset(&g_UsbLog);
-    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.4.0 (DWC3 + eUSB2 Repeater + QMP USB3 + Parade PS5169 @0x28) ===\r\n");
+    klog_str(&g_UsbLog, "=== WinQcomUsb v2.2.6.0 (DWC3 + eUSB2 Repeater + QMP USB3 + Parade PS5169 @0x28 + S0ix 0Hz Orient) ===\r\n");
     klog_str(&g_UsbLog, "USB30_MSTR_CBCR="); klog_hex32(&g_UsbLog, ext->usb_mstr_cbcr);
     klog_str(&g_UsbLog, " PIPE_CBCR="); klog_hex32(&g_UsbLog, ext->pipe_cbcr);
     klog_str(&g_UsbLog, " DWC3_GSNPSID="); klog_hex32(&g_UsbLog, ext->snps_id);
@@ -521,6 +617,8 @@ static void usb_flush_log(USB_EXT *ext) {
     }
     klog_str(&g_UsbLog, " ori_flips="); klog_u32(&g_UsbLog, ext->ori_flips);
     klog_str(&g_UsbLog, " dp_defer="); klog_u32(&g_UsbLog, ext->dp_defer_cnt);
+    klog_str(&g_UsbLog, " wakes="); klog_u32(&g_UsbLog, __atomic_load_n(&ext->wake_events, __ATOMIC_RELAXED));
+    klog_str(&g_UsbLog, " disp_off="); klog_u32(&g_UsbLog, __atomic_load_n(&ext->display_off, __ATOMIC_RELAXED) ? 1U : 0U);
     klog_str(&g_UsbLog, " cmd="); klog_hex32(&g_UsbLog, ext->last_usbcmd);
     klog_str(&g_UsbLog, " p1="); klog_hex32(&g_UsbLog, ext->last_portsc1);
     klog_nl(&g_UsbLog);
@@ -529,15 +627,37 @@ static void usb_flush_log(USB_EXT *ext) {
 
 static VOID NTAPI UsbOrientThread(PVOID Context) {
     USB_EXT *ext = (USB_EXT *)Context;
+    PVOID wait_objs[2] = { &ext->stop_event, &ext->orient_event };
     while (!__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) {
-        LARGE_INTEGER wait20ms;
-        wait20ms.QuadPart = -200000LL; /* 20 ms fast poll (< USB 100 ms attach debounce) */
-        KeWaitForSingleObject(&ext->stop_event, Executive, KernelMode, FALSE, &wait20ms);
+        uint64_t now_ms = 0ULL;
+        uint64_t burst_ms = 0ULL;
+        if (ext->qpc_freq > 0) {
+            LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+            LONGLONG bq = __atomic_load_n(&ext->burst_until_qpc, __ATOMIC_ACQUIRE);
+            if (now.QuadPart > 0) now_ms = ((uint64_t)now.QuadPart * 1000ULL) / (uint64_t)ext->qpc_freq;
+            if (bq > 0)           burst_ms = ((uint64_t)bq * 1000ULL) / (uint64_t)ext->qpc_freq;
+        }
+        uint32_t wms = qcomusb_orient_wait_ms(
+            __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) != 0 ? 1 : 0,
+            __atomic_load_n(&ext->low_power_epoch, __ATOMIC_ACQUIRE) != 0 ? 1 : 0,
+            now_ms,
+            burst_ms,
+            __atomic_load_n(&ext->dp_defer_pending, __ATOMIC_ACQUIRE) != 0 ? 1 : 0);
+        LARGE_INTEGER wait_li;
+        PLARGE_INTEGER pto = NULL;
+        if (wms != QCOMUSB_WAIT_INFINITE) {
+            wait_li.QuadPart = -10000LL * (LONGLONG)wms;
+            pto = &wait_li;
+        }
+        (void)KeWaitForMultipleObjects(2U, wait_objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, pto, NULL);
         if (__atomic_load_n(&ext->stop_flag, __ATOMIC_ACQUIRE)) break;
         if (!ext->tlmm_va) continue;
 
         UCHAR cur = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
-        if (cur == ext->orient) continue;
+        if (cur == ext->orient) {
+            __atomic_store_n(&ext->dp_defer_pending, 0, __ATOMIC_RELEASE);
+            continue;
+        }
 
         /* 15 ms debounce before switching SuperSpeed lanes (total latency ~35 ms -> zero USB2 jump) */
         LARGE_INTEGER wait15ms;
@@ -552,6 +672,7 @@ static VOID NTAPI UsbOrientThread(PVOID Context) {
          * or is still draining INTF_0 + parking DISP_CC DPTX0 clocks on hot-unplug! */
         if (usb_is_dp_phy_busy(ext)) {
             ext->dp_defer_cnt++;
+            __atomic_store_n(&ext->dp_defer_pending, 1, __ATOMIC_RELEASE);
             continue;
         }
         /* Extra 50 ms settle check so DP unplug callback / teardown cannot race right behind GPIO 11 */
@@ -563,10 +684,15 @@ static VOID NTAPI UsbOrientThread(PVOID Context) {
         }
         if (usb_is_dp_phy_busy(ext)) {
             ext->dp_defer_cnt++;
+            __atomic_store_n(&ext->dp_defer_pending, 1, __ATOMIC_RELEASE);
             continue;
         }
         confirm = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_PS5169_ORIENT) ? 1U : 0U;
-        if (confirm == ext->orient) continue;
+        if (confirm == ext->orient) {
+            __atomic_store_n(&ext->dp_defer_pending, 0, __ATOMIC_RELEASE);
+            continue;
+        }
+        __atomic_store_n(&ext->dp_defer_pending, 0, __ATOMIC_RELEASE);
 
         BOOLEAN rev = (confirm != 0U);
         if (ext->i2c0_va && ext->ps5169_ok) {
@@ -620,6 +746,14 @@ static void usb_cleanup_hw(USB_EXT *ext) {
         ObDereferenceObject(ext->thread_obj);
         ext->thread_obj = NULL;
     }
+    if (ext->disp_reg) {
+        PoUnregisterPowerSettingCallback(ext->disp_reg);
+        ext->disp_reg = NULL;
+    }
+    if (ext->lpe_reg) {
+        PoUnregisterPowerSettingCallback(ext->lpe_reg);
+        ext->lpe_reg = NULL;
+    }
     if (ext->dp_alt_cb_reg) {
         ExUnregisterCallback(ext->dp_alt_cb_reg);
         ext->dp_alt_cb_reg = NULL;
@@ -627,6 +761,22 @@ static void usb_cleanup_hw(USB_EXT *ext) {
     if (ext->dp_alt_cb_obj) {
         ObDereferenceObject(ext->dp_alt_cb_obj);
         ext->dp_alt_cb_obj = NULL;
+    }
+    if (ext->usb_ev_cb_reg) {
+        ExUnregisterCallback(ext->usb_ev_cb_reg);
+        ext->usb_ev_cb_reg = NULL;
+    }
+    if (ext->usb_ev_cb_obj) {
+        ObDereferenceObject(ext->usb_ev_cb_obj);
+        ext->usb_ev_cb_obj = NULL;
+    }
+    if (ext->batt_cb_reg) {
+        ExUnregisterCallback(ext->batt_cb_reg);
+        ext->batt_cb_reg = NULL;
+    }
+    if (ext->batt_cb_obj) {
+        ObDereferenceObject(ext->batt_cb_obj);
+        ext->batt_cb_obj = NULL;
     }
     ext->started = FALSE;
     if (ext->dispcc_va) { MmUnmapIoSpace((PVOID)ext->dispcc_va, SZ_DISP_CC); ext->dispcc_va = NULL; }
@@ -789,8 +939,32 @@ static NTSTATUS UsbPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
 
                 KeInitializeEvent(&ext->stop_event, NotificationEvent, FALSE);
+                KeInitializeEvent(&ext->orient_event, SynchronizationEvent, FALSE);
                 __atomic_store_n(&ext->stop_flag, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->low_power_epoch, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->dp_defer_pending, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->last_batt_usb_online, 0xFFFFFFFFU, __ATOMIC_RELEASE);
                 ext->started = TRUE;
+                usb_kick_burst(ext, QCOMUSB_BURST_WINDOW_MS);
+
+                /* Subscribe to QcomAudio USB-C / Battmgr events & Display/Standby power callbacks */
+                {
+                    UNICODE_STRING evName, bmName;
+                    OBJECT_ATTRIBUTES oa;
+                    RtlInitUnicodeString(&evName, L"\\Callback\\WinShengUsbEvent");
+                    InitializeObjectAttributes(&oa, &evName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&ext->usb_ev_cb_obj, &oa, TRUE, TRUE)) && ext->usb_ev_cb_obj) {
+                        ext->usb_ev_cb_reg = ExRegisterCallback(ext->usb_ev_cb_obj, UsbEventCallback, ext);
+                    }
+                    RtlInitUnicodeString(&bmName, L"\\Callback\\WinShengBattmgr");
+                    InitializeObjectAttributes(&oa, &bmName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+                    if (NT_SUCCESS(ExCreateCallback(&ext->batt_cb_obj, &oa, TRUE, TRUE)) && ext->batt_cb_obj) {
+                        ext->batt_cb_reg = ExRegisterCallback(ext->batt_cb_obj, UsbBattmgrCallback, ext);
+                    }
+                }
+                (void)PoRegisterPowerSettingCallback(Dev, kUsbGuidConsoleDisplayState, UsbDisplayStateCb, ext, &ext->disp_reg);
+                (void)PoRegisterPowerSettingCallback(Dev, kUsbGuidLowPowerEpoch, UsbLowPowerEpochCb, ext, &ext->lpe_reg);
 
                 HANDLE hTh = NULL;
                 if (NT_SUCCESS(PsCreateSystemThread(&hTh, 0x001F03FFU, NULL, NULL, NULL, UsbOrientThread, ext))) {
