@@ -128,8 +128,11 @@ static inline USB_HS_REASON usb_hs_sample(USB_HS_POLICY *s, uint64_t now,
     /* CSC is sticky even for detach. Disabled/RxDetect alone is also
      * insufficient. Require continuous CCS without PED or a verified
      * repeater fault. PR belongs to xHCI and always restarts debounce. */
-    USB_HS_REASON reason = (p.p0 & USB_PORT_CCS) ? USB_HS_NO_PED :
-                           (repeater_bad ? USB_HS_REPEATER : USB_HS_NONE);
+    /* CCS with PED is an enabled live link, not a no-PED fault. Pulsing eUSB2
+     * while xHCI owns a HID endpoint can wedge the controller and reboot. */
+    USB_HS_REASON reason = ((p.p0 & USB_PORT_CCS) && !(p.p0 & USB_PORT_PED)) ? USB_HS_NO_PED :
+                           ((!((p.p0) & USB_PORT_CCS) && repeater_bad) ?
+                            USB_HS_REPEATER : USB_HS_NONE);
     if (reason != s->candidate) {
         s->candidate = reason;
         s->since = now;
