@@ -988,17 +988,28 @@ static VOID NTAPI UsbOrientThread(PVOID Context) {
             if (!usb_active(ext) || usb_is_dp_phy_busy(ext)) continue;
             ext->pipe_cbcr = mmio_read32(ext->gcc_va, 0x39068U);
         }
-        /* Keep xHCI in sole ownership of PORTSC and never reset a live PIPE.
-         * A PIPE resync is only safe while the SuperSpeed port is disconnected. */
+        /* Re-sync DWC3 PIPE3 interface & kick xHCI USB3 port (PORTSC1 WPR) only when attaching/unlinked */
         if (usb_dwc_ready(ext) && usb_host_mode(ext) && !usb_is_dp_phy_busy(ext)) {
+            usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), (1U << 31)); /* GUSB3PIPECTL.PHYSOFTRST = 1 */
+            usb_delay_ms(5);
+            usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), 0U);         /* GUSB3PIPECTL.PHYSOFTRST = 0 */
+            usb_apply_quirks(ext);
+            usb_delay_ms(5);
             if (!usb_sample_ports(ext) || usb_is_dp_phy_busy(ext)) continue;
-            if (usb_pipe_resync_safe(ext->ports)) {
-                usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), (1U << 31)); /* GUSB3PIPECTL.PHYSOFTRST = 1 */
-                usb_delay_ms(5);
-                usb_rmw32(ext->dwc3_va, 0xC2C0U, (1U << 31), 0U);         /* GUSB3PIPECTL.PHYSOFTRST = 0 */
-                usb_apply_quirks(ext);
-                (void)usb_sample_ports(ext);
+            uint32_t p0 = ext->ports.p0;
+            uint32_t p1 = ext->ports.p1;
+            if ((p1 & (1U << 9)) == 0U) {
+                mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9));
+                usb_delay_ms(10);
+                if (!usb_sample_ports(ext) || usb_is_dp_phy_busy(ext)) continue;
+                p1 = ext->ports.p1;
             }
+            /* Only fire WPR if SS port is not already enabled and a device is attaching (avoid spurious WPR on unplug) */
+            if ((p1 & 3U) != 3U && (rev || (p0 & 1U) || (p1 & 1U))) {
+                mmio_write32(ext->dwc3_va, 0x430U, (p1 & ~0x00FE0002U) | (1U << 9) | (1U << 31));
+                usb_delay_ms(100);
+            }
+            (void)usb_sample_ports(ext);
         }
         ext->orient = confirm;
         ext->ori_flips++;

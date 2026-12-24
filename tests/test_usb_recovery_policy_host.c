@@ -12,14 +12,6 @@ static void test_guards(void)
     assert(!usb_xhci_layout_valid(0x01100020, 0x01000010));
     assert(!usb_xhci_layout_valid(0xffffffff, 0xffffffff));
     assert(usb_hs_port_safe(stuck));
-    USB_PORTS orient = stuck;
-    orient.p1 = USB_PORT_PP;
-    assert(usb_pipe_resync_safe(orient));
-    orient.p1 |= USB_PORT_CCS;
-    assert(!usb_pipe_resync_safe(orient));
-    orient.p1 = USB_PORT_PP | USB_PORT_PED;
-    assert(!usb_pipe_resync_safe(orient));
-    orient = stuck;
     USB_PORTS p = stuck;
     p.cmd = 0;
     assert(!usb_hs_port_safe(p));

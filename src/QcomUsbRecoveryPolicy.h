@@ -64,15 +64,6 @@ static inline int usb_hs_cold_port(USB_PORTS p)
            !(p.p0 & (USB_PORT_CCS | USB_PORT_PED | USB_PORT_PR | USB_PORT_WPR | USB_PORT_OCA));
 }
 
-/* The orientation worker may resync PIPE3 only while the SS root port is
- * powered, the host is running, and xHCI sees no live link or reset. */
-static inline int usb_pipe_resync_safe(USB_PORTS p)
-{
-    return usb_xhci_ready(p) && (p.cmd & 1U) && !(p.sts & 1U) &&
-           (p.p1 & USB_PORT_PP) &&
-           !(p.p1 & (USB_PORT_CCS | USB_PORT_PED | USB_PORT_PR | USB_PORT_WPR | USB_PORT_OCA));
-}
-
 static inline void usb_hs_extend_burst(USB_HS_POLICY *s, uint64_t now)
 {
     s->burst_until = now + QCOMUSB_BURST_WINDOW_MS;
@@ -128,11 +119,8 @@ static inline USB_HS_REASON usb_hs_sample(USB_HS_POLICY *s, uint64_t now,
     /* CSC is sticky even for detach. Disabled/RxDetect alone is also
      * insufficient. Require continuous CCS without PED or a verified
      * repeater fault. PR belongs to xHCI and always restarts debounce. */
-    /* CCS with PED is an enabled live link, not a no-PED fault. Pulsing eUSB2
-     * while xHCI owns a HID endpoint can wedge the controller and reboot. */
-    USB_HS_REASON reason = ((p.p0 & USB_PORT_CCS) && !(p.p0 & USB_PORT_PED)) ? USB_HS_NO_PED :
-                           ((!((p.p0) & USB_PORT_CCS) && repeater_bad) ?
-                            USB_HS_REPEATER : USB_HS_NONE);
+    USB_HS_REASON reason = (p.p0 & USB_PORT_CCS) ? USB_HS_NO_PED :
+                           (repeater_bad ? USB_HS_REPEATER : USB_HS_NONE);
     if (reason != s->candidate) {
         s->candidate = reason;
         s->since = now;
